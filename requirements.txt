@@ -1,0 +1,26 @@
+# Core
+torch>=2.0.0
+numpy>=1.24
+pyyaml>=6.0
+einops>=0.7
+safetensors>=0.4
+huggingface_hub>=0.23
+
+# Data & Vision
+pyarrow>=14.0
+pandas>=2.0
+pillow>=10.0
+opencv-python-headless>=4.8
+scikit-image>=0.22
+lpips>=0.1.4
+scipy>=1.11
+
+# Plotting, CLI & Testing
+matplotlib>=3.8
+tqdm>=4.66
+pytest>=8.0
+
+# Build Tools
+ninja
+wheel
+setuptools>=61.0

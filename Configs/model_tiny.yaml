@@ -1,0 +1,10 @@
+# Overlay: Tiny model size (~1.8-2.2M params) for probe, G1, and fast ablations
+
+model:
+  model_size: tiny
+  c0: 64
+  c_t: 128
+  l_trunk: 4
+  l_interp: 2
+  num_heads_q: 2
+  num_heads_kv: 2

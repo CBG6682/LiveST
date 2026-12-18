@@ -1,0 +1,10 @@
+# Overlay: Base model size (~8.0-9.5M params)
+
+model:
+  model_size: base
+  c0: 64
+  c_t: 256
+  l_trunk: 8
+  l_interp: 3
+  num_heads_q: 4
+  num_heads_kv: 4

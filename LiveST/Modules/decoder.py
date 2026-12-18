@@ -1,0 +1,319 @@
+"""Shared varlen decoder with pluggable spatial mixer (Attention/GDN) and auxiliary LR head."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Literal
+
+import torch
+import torch.nn as nn
+
+from varlen_convolution import VarlenConv2d, VarlenPixelShuffle, icnr_init_
+from varlen_transformer import VarlenSelfAttention1D
+from vision_deltanet import ScanMode, VisionDeltaBlock, VisionScanCache
+
+from LiveST.Modules.norm_mlp import VarlenRMSNorm
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+_UNIDIR_SCAN_SCHEDULE: tuple[ScanMode, ...] = (
+    ScanMode.ZIGZAG_HORIZ_FWD,
+    ScanMode.ZIGZAG_VERT_FWD,
+    ScanMode.ZIGZAG_DIAG_MAIN_FWD,
+    ScanMode.ZIGZAG_DIAG_ANTI_FWD,
+)
+
+
+class VarlenDecoderMixer(nn.Module):
+    """Pluggable spatial token mixer for the decoder stage."""
+
+    def __init__(
+        self,
+        dim: int,
+        mixer_type: Literal["none", "attn", "gdn_unidir", "gdn_bidir"],
+        layer_idx: int = 0,
+    ) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.mixer_type = mixer_type
+        self.layer_idx = int(layer_idx)
+
+        if mixer_type == "none":
+            self.norm = None
+            self.mixer = None
+        elif mixer_type == "attn":
+            if self.dim % 64 != 0:
+                raise ValueError(
+                    f"mixer_type='attn' requires dim to be divisible by 64, got {self.dim}."
+                )
+            num_heads = self.dim // 64
+            self.norm = VarlenRMSNorm(self.dim)
+            self.mixer = VarlenSelfAttention1D(
+                d_model=self.dim,
+                num_heads_q=num_heads,
+                num_heads_kv=num_heads,
+                is_causal=False,
+            )
+        elif mixer_type in ("gdn_unidir", "gdn_bidir"):
+            num_q_heads = max(1, (self.dim + 63) // 64)
+            num_kv_heads = num_q_heads
+            scan_mode = _UNIDIR_SCAN_SCHEDULE[self.layer_idx % len(_UNIDIR_SCAN_SCHEDULE)]
+            self.norm = VarlenRMSNorm(self.dim)
+            self.mixer = VisionDeltaBlock(
+                d_model=self.dim,
+                num_q_heads=num_q_heads,
+                num_kv_heads=num_kv_heads,
+                d_k=64,
+                d_v=64,
+                scan_mode=scan_mode,
+                bidirectional=(mixer_type == "gdn_bidir"),
+            )
+        else:
+            raise ValueError(
+                f"Unsupported mixer_type={mixer_type!r}; expected one of "
+                "('none', 'attn', 'gdn_unidir', 'gdn_bidir')."
+            )
+
+    def forward(
+        self,
+        x: Tensor,
+        cu_seqlens: Tensor,
+        grid_hw: Tensor,
+        max_seqlen: int | None = None,
+        scan_cache: VisionScanCache | None = None,
+    ) -> Tensor:
+        """Apply the configured spatial mixer with a residual connection.
+
+        Shape:
+            x: [L, D] (fp16/fp32) -> [L, D] (same dtype as x)
+            cu_seqlens: [B+1] (int32)
+            grid_hw: [B, 2] (int32)
+        """
+        if x.shape[0] == 0 or self.mixer is None or self.norm is None:
+            return x
+        x_norm = self.norm(x)
+        if self.mixer_type == "attn":
+            y = self.mixer(x_norm, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
+        else:
+            y = self.mixer(
+                x_norm,
+                cu_seqlens=cu_seqlens,
+                grid_hw=grid_hw,
+                scan_cache=scan_cache,
+            )
+        return x + y.to(x.dtype)
+
+
+class VarlenSharedDecoder(nn.Module):
+    """Shared 3B-frame decoder producing residual HR patches in 48-channel patch space."""
+
+    def __init__(
+        self,
+        c_t: int,
+        c0: int,
+        track: Literal["A", "B"],
+        use_skip: bool = True,
+        skip_fuse: Literal["add", "concat"] = "add",
+        mixer_type: str = "gdn_unidir",
+        mixer_hi_res: bool = False,
+        track_a_upsample: Literal["r2_x2", "r4"] = "r2_x2",
+        in_patch_channels: int = 48,
+    ) -> None:
+        super().__init__()
+        if track not in ("A", "B"):
+            raise ValueError(f"track must be 'A' or 'B', got {track!r}.")
+        if skip_fuse not in ("add", "concat"):
+            raise ValueError(f"skip_fuse must be 'add' or 'concat', got {skip_fuse!r}.")
+        if track_a_upsample not in ("r2_x2", "r4"):
+            raise ValueError(
+                f"track_a_upsample must be 'r2_x2' or 'r4', got {track_a_upsample!r}."
+            )
+        if c0 % 16 != 0 or in_patch_channels % 16 != 0:
+            raise ValueError(
+                f"c0 ({c0}) and in_patch_channels ({in_patch_channels}) must be multiples of 16."
+            )
+
+        self.c_t = int(c_t)
+        self.c0 = int(c0)
+        self.track = track
+        self.use_skip = bool(use_skip)
+        self.skip_fuse = skip_fuse
+        self.mixer_type = mixer_type
+        self.mixer_hi_res = bool(mixer_hi_res)
+        self.track_a_upsample = track_a_upsample
+        self.in_patch_channels = int(in_patch_channels)
+        self.scan_cache = VisionScanCache()
+
+        # Skip fusion projection (Track A fuses at c_t, Track B fuses at c0).
+        self.skip_proj: nn.Module | None = None
+        if self.use_skip:
+            if self.track == "A":
+                if self.skip_fuse == "concat":
+                    self.skip_proj = nn.Linear(self.c_t + self.c0, self.c_t, bias=False)
+                elif self.c0 != self.c_t:
+                    self.skip_proj = nn.Linear(self.c0, self.c_t, bias=False)
+            elif self.skip_fuse == "concat":
+                self.skip_proj = nn.Linear(2 * self.c0, self.c0, bias=False)
+
+        # Upsampling paths.
+        if self.track == "A" and self.track_a_upsample == "r4":
+            self.up_conv1 = VarlenConv2d(
+                self.c_t, 16 * self.in_patch_channels, kernel_size=3, stride=1
+            )
+            self.ps1 = VarlenPixelShuffle(upscale_factor=4)
+            self.mixer = None
+            self.refine = None
+            self.refine_act = None
+            self.up_conv2 = None
+            self.ps2 = None
+        else:
+            self.up_conv1 = VarlenConv2d(self.c_t, 4 * self.c0, kernel_size=3, stride=1)
+            self.ps1 = VarlenPixelShuffle(upscale_factor=2)
+            self.mixer = VarlenDecoderMixer(self.c0, mixer_type, layer_idx=0)
+            self.refine = VarlenConv2d(self.c0, self.c0, kernel_size=3, stride=1)
+            self.refine_act = nn.PReLU(num_parameters=self.c0)
+            self.up_conv2 = VarlenConv2d(
+                self.c0, 4 * self.in_patch_channels, kernel_size=5, stride=1
+            )
+            self.ps2 = VarlenPixelShuffle(upscale_factor=2)
+
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        """Apply ICNR initialization to all sub-pixel upsampling convolutions."""
+        if self.track == "A" and self.track_a_upsample == "r4":
+            icnr_init_(self.up_conv1, upscale_factor=4)
+        else:
+            icnr_init_(self.up_conv1, upscale_factor=2)
+            if self.up_conv2 is not None:
+                icnr_init_(self.up_conv2, upscale_factor=2)
+
+    def _fuse_skip(self, feat: Tensor, skip: Tensor | None) -> Tensor:
+        if not self.use_skip or skip is None:
+            return feat
+        skip_cast = skip.to(feat.dtype)
+        if self.skip_fuse == "concat":
+            assert self.skip_proj is not None
+            return self.skip_proj(torch.cat([feat, skip_cast], dim=-1))
+        if self.skip_proj is not None:
+            skip_cast = self.skip_proj(skip_cast)
+        return feat + skip_cast
+
+    def forward(
+        self,
+        f_3b: Tensor,
+        cu_3b: Tensor,
+        hw_3b: Tensor,
+        s_stem_3b: Tensor | None,
+        cu_stem_3b: Tensor | None,
+        hw_stem_3b: Tensor | None,
+        target_hr_hw: Tensor,
+        max_seqlen_mixer: int | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Decode packed 3B trunk features to residual HR patches.
+
+        Shape:
+            f_3b: [L_tr_3b, C_t] (fp16/fp32)
+            cu_3b: [3B+1] (int32), hw_3b: [3B, 2] (int32)
+            s_stem_3b: [L_stem_3b, C0] (fp16/fp32) | None
+            cu_stem_3b: [3B+1] (int32) | None, hw_stem_3b: [3B, 2] (int32) | None
+            target_hr_hw: [3B, 2] (int32)
+            returns: (pred_res_3b: [L_hr_3b, 48], cu_hr_3b: [3B+1], hw_hr_3b: [3B, 2])
+        """
+        if f_3b.shape[0] == 0:
+            empty_out = f_3b.new_empty((0, self.in_patch_channels))
+            return empty_out, cu_3b, target_hr_hw
+
+        if self.track == "A" and self.track_a_upsample == "r4":
+            x = self._fuse_skip(f_3b, s_stem_3b)
+            x, cu_x, hw_x = self.up_conv1(x, cu_3b, hw_3b)
+            pred_res, cu_hr, hw_hr = self.ps1(x, cu_x, hw_x, target_hw=target_hr_hw)
+            return pred_res.to(f_3b.dtype), cu_hr, hw_hr
+
+        if self.track == "A":
+            x = self._fuse_skip(f_3b, s_stem_3b)
+            x, cu_x, hw_x = self.up_conv1(x, cu_3b, hw_3b)
+            x, cu_mid, hw_mid = self.ps1(x, cu_x, hw_x)
+        else:
+            x, cu_x, hw_x = self.up_conv1(f_3b, cu_3b, hw_3b)
+            x, cu_mid, hw_mid = self.ps1(x, cu_x, hw_x, target_hw=hw_stem_3b)
+            x = self._fuse_skip(x, s_stem_3b)
+
+        x = x.to(f_3b.dtype)
+        if self.mixer is not None:
+            x = self.mixer(
+                x,
+                cu_seqlens=cu_mid,
+                grid_hw=hw_mid,
+                max_seqlen=max_seqlen_mixer,
+                scan_cache=self.scan_cache,
+            )
+
+        assert self.refine is not None and self.refine_act is not None
+        assert self.up_conv2 is not None and self.ps2 is not None
+        x, cu_mid, hw_mid = self.refine(x, cu_mid, hw_mid)
+        x = self.refine_act(x.to(f_3b.dtype))
+        x, cu_mid, hw_mid = self.up_conv2(x, cu_mid, hw_mid)
+        pred_res, cu_hr, hw_hr = self.ps2(x, cu_mid, hw_mid, target_hw=target_hr_hw)
+        return pred_res.to(f_3b.dtype), cu_hr, hw_hr
+
+
+class AuxLRHead(nn.Module):
+    """Training-only auxiliary head predicting midpoint LR patch residuals."""
+
+    def __init__(
+        self,
+        c_t: int,
+        track: Literal["A", "B"],
+        in_patch_channels: int = 48,
+    ) -> None:
+        super().__init__()
+        if track not in ("A", "B"):
+            raise ValueError(f"track must be 'A' or 'B', got {track!r}.")
+        self.c_t = int(c_t)
+        self.track = track
+        self.in_patch_channels = int(in_patch_channels)
+
+        if self.track == "B":
+            self.up_conv = VarlenConv2d(
+                self.c_t, 4 * self.in_patch_channels, kernel_size=3, stride=1
+            )
+            self.ps = VarlenPixelShuffle(upscale_factor=2)
+            self.conv = None
+        else:
+            self.up_conv = None
+            self.ps = None
+            self.conv = VarlenConv2d(self.c_t, self.in_patch_channels, kernel_size=3, stride=1)
+
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        """Apply ICNR initialization for Track B sub-pixel upsampling."""
+        if self.up_conv is not None:
+            icnr_init_(self.up_conv, upscale_factor=2)
+
+    def forward(
+        self,
+        f_mid: Tensor,
+        cu_mid: Tensor,
+        hw_mid: Tensor,
+        target_lr_hw: Tensor,
+    ) -> Tensor:
+        """Predict residual LR patches for the interpolated midpoint frame.
+
+        Shape:
+            f_mid: [L_mid_tr, C_t] (fp16/fp32)
+            cu_mid: [B+1] (int32), hw_mid: [B, 2] (int32)
+            target_lr_hw: [B, 2] (int32)
+            returns: [L_lr_mid, 48] (same dtype as f_mid)
+        """
+        if f_mid.shape[0] == 0:
+            return f_mid.new_empty((0, self.in_patch_channels))
+        if self.track == "B":
+            assert self.up_conv is not None and self.ps is not None
+            x, cu_x, hw_x = self.up_conv(f_mid, cu_mid, hw_mid)
+            out, _, _ = self.ps(x, cu_x, hw_x, target_hw=target_lr_hw)
+        else:
+            assert self.conv is not None
+            out, _, _ = self.conv(f_mid, cu_mid, hw_mid)
+        return out.to(f_mid.dtype)

@@ -1,0 +1,40 @@
+# Overlay: End-to-end Smoke Test (50 steps, isolated HF smoke/ sandbox)
+
+model:
+  model_size: tiny
+  c0: 64
+  c_t: 128
+  l_trunk: 4
+  l_interp: 2
+  num_heads_q: 2
+  num_heads_kv: 2
+
+data:
+  stage1_max_shards: 1
+  stage2_max_train_shards: 1
+  stage2_max_val_shards: 1
+  data_budget_stage1_gb: 1.0
+  data_budget_stage2_gb: 1.0
+  num_workers: 0
+
+train:
+  run_name: smoke_test
+  seed: 42
+  resume: false
+  stage1_steps: 50
+  stage2_steps: 20
+  token_budget_stage1: 8192
+  token_budget_stage2: 8192
+  warmup_steps: 5
+  log_every_steps: 10
+  val_every_steps: 25
+  ckpt_every_steps: 25
+  hf_sync_every_minutes: 5.0
+  budget_hours: 0.5
+
+hf:
+  prefix: smoke
+
+eval:
+  bench_warmup: 5
+  bench_iters: 20

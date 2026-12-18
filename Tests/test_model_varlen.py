@@ -1,0 +1,145 @@
+"""Unit tests for LiteST-K varlen batch parity, shapes, gradient flow, and B=1."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from LiveST.Data.collator import VarlenSTVSRCollator
+from LiveST.Models.litest_k import LiteSTK, build_litest_k
+from LiveST.Modules.losses import LiteSTKLoss
+from LiveST.Utils.config import ModelConfig, TrainConfig
+
+try:
+    import varlen_convolution  # noqa: F401
+    import varlen_transformer  # noqa: F401
+    import vision_deltanet  # noqa: F401
+
+    HAS_ALL_KERNELS = True
+except ImportError:
+    HAS_ALL_KERNELS = False
+
+requires_cuda_kernels = pytest.mark.skipif(
+    not (torch.cuda.is_available() and HAS_ALL_KERNELS),
+    reason="Requires CUDA GPU and all 4 custom kernel packages.",
+)
+
+
+def _tiny_cfg(track: str = "A", decoder_mixer: str = "gdn_unidir") -> ModelConfig:
+    return ModelConfig(
+        track=track,
+        model_size="tiny",
+        c0=64,
+        c_t=128,
+        l_trunk=2,
+        l_interp=1,
+        num_heads_q=2,
+        num_heads_kv=2,
+        decoder_mixer=decoder_mixer,
+    )
+
+
+def _make_triplet(h: int, w: int, seed: int = 0) -> dict[str, torch.Tensor]:
+    gen = torch.Generator().manual_seed(seed)
+    return {
+        "im1": torch.randint(0, 256, (3, h, w), dtype=torch.uint8, generator=gen),
+        "im2": torch.randint(0, 256, (3, h, w), dtype=torch.uint8, generator=gen),
+        "im3": torch.randint(0, 256, (3, h, w), dtype=torch.uint8, generator=gen),
+    }
+
+
+@requires_cuda_kernels
+@pytest.mark.parametrize("track", ["A", "B"])
+def test_varlen_batch_parity_two_crops(track: str) -> None:
+    """Packed 2-crop varlen batch output must match running each sample individually (FP16)."""
+    torch.manual_seed(42)
+    model = build_litest_k(_tiny_cfg(track=track, decoder_mixer="gdn_unidir")).cuda().eval()
+    collator = VarlenSTVSRCollator(track=track, patch_size=4, dtype=torch.float16, include_gt=True)
+
+    s1 = _make_triplet(128, 128, seed=10)
+    s2 = _make_triplet(192, 192, seed=20)
+
+    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16):
+        b_packed = collator([s1, s2]).to("cuda")
+        out_packed = model(b_packed)
+
+        out_1 = model(collator([s1]).to("cuda"))
+        out_2 = model(collator([s2]).to("cuda"))
+
+    n1 = int(b_packed.cu_hr_b[1].item())
+    for name in ("pred_t", "pred_mid", "pred_t1"):
+        packed_val = getattr(out_packed, name).float()
+        single_val = torch.cat([getattr(out_1, name).float(), getattr(out_2, name).float()], dim=0)
+        assert packed_val.shape == single_val.shape
+        assert torch.isfinite(packed_val).all(), f"Non-finite values in {name}"
+        max_diff = float((packed_val - single_val).abs().max().item())
+        mean_diff = float((packed_val - single_val).abs().mean().item())
+        assert mean_diff < 5e-3, f"Parity mean diff too large for {name}: {mean_diff:.6f}"
+        assert max_diff < 5e-2, f"Parity max diff too large for {name}: {max_diff:.6f}"
+
+    assert int(out_packed.pred_mid[:n1].shape[0]) == out_1.pred_mid.shape[0]
+
+
+@requires_cuda_kernels
+@pytest.mark.parametrize("track", ["A", "B"])
+def test_gradient_flow_no_nan_inf(track: str) -> None:
+    """Forward + backward in FP16 must produce finite gradients across learnable parameters."""
+    torch.manual_seed(7)
+    model = build_litest_k(_tiny_cfg(track=track, decoder_mixer="gdn_unidir")).cuda().train()
+    criterion = LiteSTKLoss(TrainConfig()).cuda()
+    collator = VarlenSTVSRCollator(track=track, patch_size=4, dtype=torch.float16, include_gt=True)
+
+    batch = collator([_make_triplet(128, 128, seed=3), _make_triplet(128, 160, seed=4)]).to("cuda")
+    with torch.amp.autocast("cuda", dtype=torch.float16):
+        out = model(batch)
+        loss, logs = criterion(out, batch, stage=2)
+
+    assert torch.isfinite(loss), f"Non-finite loss: {logs}"
+    loss.backward()
+
+    grad_count = 0
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        assert param.grad is not None, f"Missing gradient for parameter: {name}"
+        assert torch.isfinite(param.grad).all(), f"Non-finite gradient for parameter: {name}"
+        grad_count += 1
+    assert grad_count > 0
+
+
+@requires_cuda_kernels
+@pytest.mark.parametrize("track", ["A", "B"])
+def test_full_720p_single_sample_and_trunk_grid(track: str) -> None:
+    """Verify B=1 full 720x1280 output and shared 45x80 trunk grid for both tracks."""
+    model = build_litest_k(_tiny_cfg(track=track, decoder_mixer="none")).cuda().eval()
+    collator = VarlenSTVSRCollator(track=track, patch_size=4, dtype=torch.float16, include_gt=False)
+
+    h_lr, w_lr = (180, 320) if track == "A" else (360, 640)
+    sample = {
+        "lr_t": torch.rand(3, h_lr, w_lr, dtype=torch.float32),
+        "lr_t1": torch.rand(3, h_lr, w_lr, dtype=torch.float32),
+    }
+    batch = collator([sample]).to("cuda")
+
+    # Shared trunk grid must be 45x80 (3,600 tokens per frame) for both Track A and B.
+    assert batch.hw_tr.tolist() == [[45, 80], [45, 80]]
+    assert batch.hw_mid_tr.tolist() == [[45, 80]]
+    assert batch.orig_hr_hw.tolist() == [[720, 1280]]
+
+    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16):
+        out = model(batch)
+
+    expected_hr_tokens = 180 * 320  # 57,600 tokens at 720p with patch_size=4.
+    assert out.pred_t.shape == (expected_hr_tokens, 48)
+    assert out.pred_mid.shape == (expected_hr_tokens, 48)
+    assert out.pred_t1.shape == (expected_hr_tokens, 48)
+    assert out.aux_lr_mid is None
+    assert torch.isfinite(out.pred_mid).all()
+
+
+def test_litestk_config_class_importable() -> None:
+    """Lightweight CPU sanity check that LiteSTK and ModelConfig are wired cleanly."""
+    cfg = _tiny_cfg(track="A", decoder_mixer="gdn_unidir")
+    assert cfg.c_t % 64 == 0
+    assert cfg.c0 % 16 == 0
+    assert LiteSTK is not None

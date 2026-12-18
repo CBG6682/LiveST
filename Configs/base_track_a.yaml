@@ -1,0 +1,101 @@
+# LiteST-K Base Configuration: Track A (x4 spatial, x2 temporal) - Small
+
+model:
+  track: A
+  model_size: small
+  patch_size: 4
+  in_patch_channels: 48
+  c0: 64
+  c_t: 192
+  l_trunk: 6
+  l_interp: 3
+  num_heads_q: 3
+  num_heads_kv: 3
+  mlp_ratio: 2.0
+  stem_kernel: 3
+  use_stem_refine_conv: true
+  activation: gelu
+  use_skip: true
+  skip_fuse: add
+  use_peg: true
+  peg_every_n: 2
+  use_trunk_attn: true
+  decoder_mixer: gdn_unidir
+  decoder_mixer_hi_res: false
+  decoder_mixer_hi_res_dim: 48
+  track_a_upsample: r2_x2
+  use_aux_lr_head: true
+  enable_t_embed: false
+
+data:
+  stage1_dataset: bijinc/vimeo-90k-medium
+  stage2_dataset: danjacobellis/vimeo1080p
+  eval_vid4_repo: Iceclear/REDS4
+  eval_vid4_file: Vid4.zip
+  eval_vimeo_test_repo: paschalc24/vimeo-90k-test-full
+  kaggle_adobe240_path: ""
+  kaggle_gopro240_path: ""
+  working_dir: /kaggle/working
+  temp_dir: /kaggle/temp
+  max_working_gb: 16.0
+  data_budget_stage1_gb: 6.0
+  data_budget_stage2_gb: 5.0
+  stage1_max_shards: null
+  stage2_max_train_shards: 10
+  stage2_max_val_shards: 1
+  stage2_strides: [2, 4, 8]
+  stage2_target_hw: [720, 1280]
+  val_ratio_vimeo: 0.01
+  hr_codec: jpeg95
+  crop_sizes_stage1: [[128, 128], [192, 192], [256, 256]]
+  crop_sizes_stage2: [[256, 256], [320, 320], [384, 384]]
+  num_workers: 2
+  pin_memory: true
+
+train:
+  run_name: track_a_small
+  seed: 42
+  resume: true
+  stages_to_run: [preprocess, pretrain, finetune, eval, benchmark]
+  stage1_steps: 40000
+  stage2_steps: 20000
+  token_budget_stage1: 16384
+  token_budget_stage2: 16384
+  grad_accum_steps: 1
+  grad_clip: 1.0
+  ema_decay: 0.999
+  lr_stage1: 2.0e-4
+  lr_stage2: 1.0e-4
+  lr_min: 1.0e-6
+  warmup_steps: 1000
+  adam_betas: [0.9, 0.99]
+  weight_decay: 0.0
+  charb_eps: 1.0e-3
+  w_t: 1.0
+  w_t1: 1.0
+  w_mid: 1.0
+  w_aux_lr: 0.1
+  w_temp: 0.1
+  p_random_t: 0.0
+  log_every_steps: 100
+  val_every_steps: 2000
+  ckpt_every_steps: 5000
+  hf_sync_every_minutes: 30.0
+  budget_hours: 8.0
+
+hf:
+  repo_id: CBG6682/LiveST
+  repo_type: model
+  token_secret_name: HF_TOKEN
+  prefix: ""
+  enabled: true
+
+eval:
+  use_y_channel: true
+  crop_border: 4
+  vid4_window_skip: 2
+  compute_lpips: true
+  compute_tof: true
+  vis_top_k: 4
+  bench_warmup: 20
+  bench_iters: 100

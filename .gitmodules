@@ -1,0 +1,12 @@
+[submodule "Third_party/Varlen-Gated-DeltaNet"]
+	path = Third_party/Varlen-Gated-DeltaNet
+	url = https://github.com/CBG6682/Varlen-Gated-DeltaNet.git
+[submodule "Third_party/Vision-Gated-DeltaNet"]
+	path = Third_party/Vision-Gated-DeltaNet
+	url = https://github.com/CBG6682/Vision-Gated-DeltaNet.git
+[submodule "Third_party/Varlen-Convolution"]
+	path = Third_party/Varlen-Convolution
+	url = https://github.com/CBG6682/Varlen-Convolution.git
+[submodule "Third_party/Varlen-Attention"]
+	path = Third_party/Varlen-Attention
+	url = https://github.com/CBG6682/Varlen-Attention.git

@@ -1,0 +1,322 @@
+"""FP16-safe STVSR training engine with cosine+warmup schedule, EMA, and HF sync."""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import Any
+
+import torch
+import torch.nn as nn
+
+from LiveST.Data.collator import VarlenGPUPrefetcher
+from LiveST.Engine.checkpoint import CheckpointManager, ModelEMA
+from LiveST.Engine.evaluator import STVSREvaluator
+from LiveST.Modules.losses import LiteSTKLoss
+from LiveST.Utils.config import ExperimentConfig
+
+
+def _build_cosine_warmup_scheduler(
+    optimizer: torch.optim.Optimizer,
+    total_steps: int,
+    warmup_steps: int,
+    lr_max: float,
+    lr_min: float,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Create a linear-warmup + cosine-decay LR scheduler."""
+    min_ratio = float(lr_min) / max(float(lr_max), 1e-12)
+    warm = max(0, int(warmup_steps))
+    total = max(1, int(total_steps))
+
+    def lr_lambda(step: int) -> float:
+        if warm > 0 and step < warm:
+            return float(step + 1) / float(warm)
+        if step >= total:
+            return min_ratio
+        progress = float(step - warm) / float(max(1, total - warm))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_ratio + (1.0 - min_ratio) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+class STVSRTrainer:
+    """Manage Stage 1 / Stage 2 training of LiteST-K with checkpointing and time budgets."""
+
+    def __init__(
+        self,
+        cfg: ExperimentConfig,
+        model: nn.Module,
+        ckpt_manager: CheckpointManager,
+        stage: int = 1,
+        device: torch.device | str | None = None,
+        evaluator: STVSREvaluator | None = None,
+    ) -> None:
+        if stage not in (1, 2):
+            raise ValueError(f"stage must be 1 or 2, got {stage}.")
+        self.cfg = cfg
+        self.stage = int(stage)
+        self.device = torch.device(device) if device is not None else torch.device(
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
+        self.use_cuda = self.device.type == "cuda"
+        self.model = model.to(self.device)
+        self.ckpt = ckpt_manager
+        self.evaluator = evaluator
+
+        tcfg = cfg.train
+        self.total_steps = int(tcfg.stage1_steps if self.stage == 1 else tcfg.stage2_steps)
+        lr_max = float(tcfg.lr_stage1 if self.stage == 1 else tcfg.lr_stage2)
+
+        self.criterion = LiteSTKLoss(tcfg).to(self.device)
+        self.optimizer = torch.optim.AdamW(
+            self.model.parameters(),
+            lr=lr_max,
+            betas=tuple(tcfg.adam_betas),
+            weight_decay=float(tcfg.weight_decay),
+        )
+        self.scheduler = _build_cosine_warmup_scheduler(
+            self.optimizer,
+            total_steps=self.total_steps,
+            warmup_steps=tcfg.warmup_steps,
+            lr_max=lr_max,
+            lr_min=tcfg.lr_min,
+        )
+        self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_cuda)
+        self.ema = ModelEMA(self.model, decay=tcfg.ema_decay)
+
+        self.step = 0
+        self.epoch = 0
+        self.best_metric = -float("inf")
+        self.history: list[dict[str, float]] = []
+
+    def _maybe_resume(
+        self,
+        sampler: Any | None = None,
+        prev_stage_rel_dir: str | None = None,
+    ) -> bool:
+        """Resume from current stage checkpoint or warm-start from previous stage best."""
+        if not self.cfg.train.resume:
+            return False
+
+        state = self.ckpt.load(
+            model=self.model,
+            ema=self.ema,
+            optimizer=self.optimizer,
+            scheduler=self.scheduler,
+            scaler=self.scaler,
+            slot="last",
+            resume=True,
+            restore_optimizer=True,
+            restore_rng=True,
+        )
+        if state["loaded"]:
+            self.step = state["step"]
+            self.epoch = state["epoch"]
+            self.best_metric = state["best_metric"]
+            if sampler is not None and state["sampler"] is not None:
+                sampler.load_state_dict(state["sampler"])
+            return True
+
+        # Stage 2 warm-start from Stage 1 best weights if available.
+        if prev_stage_rel_dir:
+            prev_state = self.ckpt.load(
+                model=self.model,
+                ema=self.ema,
+                slot="best",
+                resume=True,
+                restore_optimizer=False,
+                restore_rng=False,
+                prev_stage_rel_dir=prev_stage_rel_dir,
+            )
+            if prev_state["loaded"]:
+                return True
+        return False
+
+    def fit(
+        self,
+        train_loader: Any,
+        val_dataset: Any | None = None,
+        max_steps: int | None = None,
+        max_val_samples: int | None = None,
+        prev_stage_rel_dir: str | None = None,
+        sampler: Any | None = None,
+    ) -> dict[str, Any]:
+        """Run training loop up to `total_steps` or `budget_hours` with periodic HF sync."""
+        target_steps = self.total_steps if max_steps is None else min(self.total_steps, int(max_steps))
+        tcfg = self.cfg.train
+        grad_accum = max(1, int(tcfg.grad_accum_steps))
+        sync_interval_s = max(0.0, float(tcfg.hf_sync_every_minutes) * 60.0)
+        budget_s = float(tcfg.budget_hours) * 3600.0 if tcfg.budget_hours > 0 else float("inf")
+
+        self._maybe_resume(sampler=sampler, prev_stage_rel_dir=prev_stage_rel_dir)
+        self.model.train()
+
+        start_time = time.monotonic()
+        last_hf_sync = start_time
+        stopped_by_budget = False
+        first_fresh_save = not tcfg.resume
+
+        self.optimizer.zero_grad(set_to_none=True)
+        micro_step = 0
+        running_logs: dict[str, float] = {}
+
+        while self.step < target_steps:
+            if sampler is not None and hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(self.epoch)
+
+            prefetcher = VarlenGPUPrefetcher(
+                train_loader,
+                device=self.device,
+                pin_memory=self.cfg.data.pin_memory,
+            )
+
+            for batch in prefetcher:
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_cuda):
+                    outputs = self.model(batch)
+                    loss, logs = self.criterion(outputs, batch, stage=self.stage)
+                    scaled_loss = loss / float(grad_accum)
+
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(
+                        f"Non-finite loss encountered at step {self.step}: {logs}"
+                    )
+
+                self.scaler.scale(scaled_loss).backward()
+                micro_step += 1
+
+                for k, v in logs.items():
+                    running_logs[k] = running_logs.get(k, 0.0) + v / float(grad_accum)
+
+                if micro_step % grad_accum != 0:
+                    continue
+
+                if tcfg.grad_clip > 0.0:
+                    self.scaler.unscale_(self.optimizer)
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=float(tcfg.grad_clip))
+
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                self.optimizer.zero_grad(set_to_none=True)
+                self.scheduler.step()
+                self.ema.update(self.model)
+
+                self.step += 1
+                lr_now = float(self.optimizer.param_groups[0]["lr"])
+                step_log = {"step": float(self.step), "lr": lr_now, **running_logs}
+                running_logs = {}
+
+                if self.step % max(1, tcfg.log_every_steps) == 0 or self.step == 1 or self.step == target_steps:
+                    self.history.append(step_log)
+                    print(
+                        f"[Stage {self.stage} | Step {self.step:06d}/{target_steps:06d}] "
+                        f"loss={step_log.get('loss_total', 0.0):.5f} lr={lr_now:.2e}"
+                    )
+
+                if (
+                    self.evaluator is not None
+                    and val_dataset is not None
+                    and tcfg.val_every_steps > 0
+                    and self.step % tcfg.val_every_steps == 0
+                ):
+                    eval_res = self.evaluator.evaluate(
+                        self.ema.module,
+                        val_dataset,
+                        max_samples=max_val_samples,
+                        compute_tof=False,
+                    )
+                    val_psnr = float(eval_res["psnr_center"])
+                    step_log["val_psnr"] = val_psnr
+                    if self.history and self.history[-1]["step"] == float(self.step):
+                        self.history[-1]["val_psnr"] = val_psnr
+                    else:
+                        self.history.append({"step": float(self.step), "val_psnr": val_psnr})
+
+                    print(
+                        f"[Stage {self.stage} | Val @ {self.step:06d}] "
+                        f"PSNR={val_psnr:.3f} dB SSIM={eval_res['ssim_center']:.4f}"
+                    )
+                    if val_psnr > self.best_metric:
+                        self.best_metric = val_psnr
+                        self.ckpt.save(
+                            slot="best",
+                            model=self.model,
+                            ema=self.ema,
+                            optimizer=self.optimizer,
+                            scheduler=self.scheduler,
+                            scaler=self.scaler,
+                            step=self.step,
+                            epoch=self.epoch,
+                            best_metric=self.best_metric,
+                            sampler_state=sampler.state_dict() if sampler is not None else None,
+                            sync_hf=True,
+                            resume_flag=not first_fresh_save,
+                        )
+                        first_fresh_save = False
+
+                if tcfg.ckpt_every_steps > 0 and self.step % tcfg.ckpt_every_steps == 0:
+                    now = time.monotonic()
+                    do_sync = (now - last_hf_sync) >= sync_interval_s
+                    self.ckpt.save(
+                        slot=f"step_{self.step:06d}",
+                        model=self.model,
+                        ema=self.ema,
+                        optimizer=self.optimizer,
+                        scheduler=self.scheduler,
+                        scaler=self.scaler,
+                        step=self.step,
+                        epoch=self.epoch,
+                        best_metric=self.best_metric,
+                        sampler_state=sampler.state_dict() if sampler is not None else None,
+                        sync_hf=do_sync,
+                        resume_flag=not first_fresh_save,
+                    )
+                    if do_sync:
+                        last_hf_sync = now
+                        first_fresh_save = False
+
+                elapsed = time.monotonic() - start_time
+                if elapsed >= budget_s:
+                    stopped_by_budget = True
+                    print(
+                        f"[Stage {self.stage}] Time budget ({tcfg.budget_hours:.2f}h) reached "
+                        f"at step {self.step}. Saving last checkpoint and exiting cleanly."
+                    )
+                    break
+
+                if self.step >= target_steps:
+                    break
+
+            if stopped_by_budget:
+                break
+            self.epoch += 1
+
+        # Always save final `last/` checkpoint and sync to HF if enabled.
+        self.ckpt.save(
+            slot="last",
+            model=self.model,
+            ema=self.ema,
+            optimizer=self.optimizer,
+            scheduler=self.scheduler,
+            scaler=self.scaler,
+            step=self.step,
+            epoch=self.epoch,
+            best_metric=self.best_metric,
+            sampler_state=sampler.state_dict() if sampler is not None else None,
+            sync_hf=True,
+            resume_flag=not first_fresh_save,
+        )
+
+        completed = self.step >= self.total_steps and not stopped_by_budget
+        summary = {
+            "stage": self.stage,
+            "step": self.step,
+            "epoch": self.epoch,
+            "best_metric": self.best_metric if math.isfinite(self.best_metric) else None,
+            "completed": completed,
+            "stopped_by_budget": stopped_by_budget,
+            "history": self.history,
+        }
+        if completed:
+            self.ckpt.mark_stage_done(summary, sync_hf=True)
+        return summary

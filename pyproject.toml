@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel", "ninja"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "LiveST"
+version = "0.1.0"
+description = "LiteST-K: Lightweight Flow-Free Varlen 2-Frame STVSR on Tesla T4"
+readme = "readme.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0.0",
+    "numpy>=1.24",
+    "pyyaml>=6.0",
+    "einops>=0.7",
+    "safetensors>=0.4",
+    "huggingface_hub>=0.23",
+    "pyarrow>=14.0",
+    "pandas>=2.0",
+    "pillow>=10.0",
+    "opencv-python-headless>=4.8",
+    "scikit-image>=0.22",
+    "lpips>=0.1.4",
+    "scipy>=1.11",
+    "matplotlib>=3.8",
+    "tqdm>=4.66",
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["LiveST*"]
+exclude = ["Tests*", "Benchmark*", "Scripts*", "Third_party*", "Assets*", "Docs*", "Configs*"]
+
+[tool.pytest.ini_options]
+testpaths = ["Tests"]
+markers = [
+    "cuda: marks tests that require a CUDA GPU",
+]
