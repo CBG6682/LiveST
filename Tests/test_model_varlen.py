@@ -6,7 +6,6 @@ import pytest
 import torch
 
 from LiveST.Data.collator import VarlenSTVSRCollator
-from LiveST.Models.litest_k import LiteSTK, build_litest_k
 from LiveST.Modules.losses import LiteSTKLoss
 from LiveST.Utils.config import ModelConfig, TrainConfig
 
@@ -15,8 +14,12 @@ try:
     import varlen_transformer  # noqa: F401
     import vision_deltanet  # noqa: F401
 
+    from LiveST.Models.litest_k import LiteSTK, build_litest_k
+
     HAS_ALL_KERNELS = True
 except ImportError:
+    LiteSTK = None  # type: ignore[assignment,misc]
+    build_litest_k = None  # type: ignore[assignment]
     HAS_ALL_KERNELS = False
 
 requires_cuda_kernels = pytest.mark.skipif(
@@ -138,8 +141,9 @@ def test_full_720p_single_sample_and_trunk_grid(track: str) -> None:
 
 
 def test_litestk_config_class_importable() -> None:
-    """Lightweight CPU sanity check that LiteSTK and ModelConfig are wired cleanly."""
+    """Lightweight CPU sanity check that ModelConfig (and LiteSTK when kernels exist) are wired cleanly."""
     cfg = _tiny_cfg(track="A", decoder_mixer="gdn_unidir")
     assert cfg.c_t % 64 == 0
     assert cfg.c0 % 16 == 0
-    assert LiteSTK is not None
+    if HAS_ALL_KERNELS:
+        assert LiteSTK is not None

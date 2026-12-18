@@ -6,6 +6,7 @@ import argparse
 import csv
 import io
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -17,6 +18,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from PIL import Image
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
 from LiveST.Utils.metrics import compute_psnr, compute_ssim
 

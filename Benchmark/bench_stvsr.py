@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -12,6 +13,10 @@ from typing import Any, Callable, Sequence
 import numpy as np
 import torch
 from torch import Tensor
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
 from Benchmark.baselines import (
     BicubicBaseline,

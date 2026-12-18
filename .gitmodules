@@ -10,3 +10,6 @@
 [submodule "Third_party/Varlen-Attention"]
 	path = Third_party/Varlen-Attention
 	url = https://github.com/CBG6682/Varlen-Attention.git
+[submodule "Third_party/cutlass"]
+	path = Third_party/cutlass
+	url = https://github.com/NVIDIA/cutlass.git

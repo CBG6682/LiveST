@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.metadata
+import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
 from LiveST.Utils.config import load_config
 from LiveST.Utils.env import check_disk_budget, get_env_key, get_gpu_info
@@ -21,6 +29,30 @@ KERNEL_SPECS: tuple[tuple[str, str], ...] = (
     ("Third_party/Varlen-Convolution", "varlen_convolution"),
     ("Third_party/Varlen-Attention", "varlen_transformer"),
 )
+
+# Relative nested CUTLASS locations inside each kernel submodule.
+KERNEL_CUTLASS_LINKS: tuple[tuple[str, str], ...] = (
+    ("Third_party/Varlen-Gated-DeltaNet", "third_party/cutlass"),
+    ("Third_party/Vision-Gated-DeltaNet", "third_party/cutlass"),
+    ("Third_party/Varlen-Convolution", "Third_party/cutlass"),
+    ("Third_party/Varlen-Attention", "third_party/cutlass"),
+)
+
+# Non-torch runtime/build packages checked by `_ensure_project_packages`.
+_NON_TORCH_PACKAGES: tuple[tuple[str, str], ...] = (
+    ("lpips", "lpips"),
+    ("ninja", "ninja"),
+    ("einops", "einops"),
+    ("safetensors", "safetensors"),
+    ("huggingface_hub", "huggingface_hub"),
+    ("yaml", "pyyaml"),
+    ("pyarrow", "pyarrow"),
+    ("skimage", "scikit-image"),
+    ("cv2", "opencv-python-headless"),
+    ("tqdm", "tqdm"),
+)
+
+_CUTLASS_REPO_URL = "https://github.com/NVIDIA/cutlass.git"
 
 
 def _get_git_sha(repo_dir: Path) -> str:
@@ -40,69 +72,223 @@ def _get_git_sha(repo_dir: Path) -> str:
         return "unknown"
 
 
+def ensure_shared_cutlass(repo_root: Path) -> Path:
+    """Ensure a single shared CUTLASS checkout exists and symlink all kernel submodules to it."""
+    shared_cutlass = (repo_root / "Third_party" / "cutlass").resolve()
+    sentinel = shared_cutlass / "include" / "cute" / "tensor.hpp"
+
+    if not sentinel.is_file():
+        print("[setup_env] Initializing shared Third_party/cutlass submodule...")
+        try:
+            subprocess.run(
+                ["git", "-C", str(repo_root), "submodule", "update", "--init", "--depth", "1", "Third_party/cutlass"],
+                check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[setup_env] Submodule init failed ({exc}); falling back to shallow clone.")
+
+    if not sentinel.is_file():
+        if shared_cutlass.is_symlink():
+            shared_cutlass.unlink()
+        elif shared_cutlass.is_dir():
+            shutil.rmtree(shared_cutlass)
+        shared_cutlass.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "clone", "--depth", "1", _CUTLASS_REPO_URL, str(shared_cutlass)],
+            check=True,
+        )
+
+    if not sentinel.is_file():
+        raise FileNotFoundError(f"CUTLASS header not found after setup: {sentinel}")
+
+    os.environ["CUTLASS_PATH"] = str(shared_cutlass)
+
+    for sub_rel, link_rel in KERNEL_CUTLASS_LINKS:
+        sub_dir = repo_root / sub_rel
+        if not sub_dir.is_dir():
+            continue
+        link_path = sub_dir / link_rel
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if link_path.is_symlink():
+            try:
+                if link_path.resolve() == shared_cutlass and (link_path / "include" / "cute" / "tensor.hpp").is_file():
+                    continue
+            except OSError:
+                pass
+            link_path.unlink()
+        elif link_path.exists():
+            if link_path.is_dir():
+                shutil.rmtree(link_path)
+            else:
+                link_path.unlink()
+
+        link_path.symlink_to(shared_cutlass, target_is_directory=True)
+
+    return shared_cutlass
+
+
+def _ensure_project_packages(repo_root: Path) -> None:
+    """Install LiveST editable package and any missing non-torch dependencies."""
+    needs_editable = True
+    try:
+        dist = importlib.metadata.distribution("LiveST")
+        if dist is not None:
+            needs_editable = False
+    except importlib.metadata.PackageNotFoundError:
+        needs_editable = True
+
+    if needs_editable:
+        print("[setup_env] Installing LiveST in editable mode...")
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                "--no-deps",
+                "--no-build-isolation",
+                "-e",
+                str(repo_root),
+            ],
+            check=True,
+        )
+
+    missing: list[str] = []
+    for import_name, pip_name in _NON_TORCH_PACKAGES:
+        if importlib.util.find_spec(import_name) is None:
+            missing.append(pip_name)
+
+    if missing:
+        print(f"[setup_env] Installing missing non-torch packages: {', '.join(missing)}")
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", *missing],
+            check=True,
+        )
+
+
+def _verify_single_kernel_subprocess(pkg_name: str) -> tuple[bool, str]:
+    """Verify a kernel package and its `_C` extension in a fresh Python subprocess."""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", f"import {pkg_name}, {pkg_name}._C"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+    if proc.returncode == 0:
+        return True, ""
+    detail = (proc.stderr or proc.stdout).strip()
+    return False, detail
+
+
 def _verify_kernel_imports() -> dict[str, bool]:
-    """Verify each kernel package and its compiled `_C` extension can be imported."""
+    """Verify each kernel package and its compiled `_C` extension in clean subprocesses."""
     results: dict[str, bool] = {}
     for _, pkg_name in KERNEL_SPECS:
-        try:
-            importlib.import_module(pkg_name)
-            importlib.import_module(f"{pkg_name}._C")
-            results[pkg_name] = True
-        except Exception:
-            results[pkg_name] = False
+        ok, err = _verify_single_kernel_subprocess(pkg_name)
+        results[pkg_name] = ok
+        if not ok and err:
+            print(f"[setup_env] Kernel import failed for {pkg_name}: {err}", file=sys.stderr)
     return results
 
 
-def _build_and_install_wheels(repo_root: Path, wheel_dir: Path) -> dict[str, Any]:
-    """Build wheels for all 4 submodules in order and install them locally."""
+def _build_and_install_single_wheel(
+    sub_dir: Path,
+    pkg_name: str,
+    wheel_dir: Path,
+    env: dict[str, str],
+) -> tuple[list[str], dict[str, dict[str, str]]]:
+    """Build and install wheel(s) for a single kernel submodule."""
+    existing_before = {p.name for p in wheel_dir.glob("*.whl")}
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "--no-build-isolation",
+            "--ignore-requires-python",
+            "-w",
+            str(wheel_dir),
+            str(sub_dir),
+        ],
+        check=True,
+        env=env,
+    )
+    existing_after = {p.name for p in wheel_dir.glob("*.whl")}
+    new_wheels = sorted(existing_after - existing_before)
+    if not new_wheels:
+        raise RuntimeError(f"No wheel produced for {sub_dir} ({pkg_name}).")
+
+    entries: dict[str, dict[str, str]] = {}
+    for whl_name in new_wheels:
+        whl_path = wheel_dir / whl_name
+        entries[whl_name] = {
+            "package": pkg_name,
+            "sha256": compute_sha256(whl_path),
+        }
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--no-deps",
+                "--ignore-requires-python",
+                "--force-reinstall",
+                str(whl_path),
+            ],
+            check=True,
+            env=env,
+        )
+
+    return new_wheels, entries
+
+
+def _build_and_install_wheels(
+    repo_root: Path,
+    wheel_dir: Path,
+    cutlass_dir: Path,
+    force_rebuild: bool = False,
+) -> dict[str, Any]:
+    """Build wheels for all 4 submodules in order and install them locally with ABI retry."""
     wheel_dir.mkdir(parents=True, exist_ok=True)
     built_wheels: dict[str, dict[str, str]] = {}
+    env = {**os.environ, "CUTLASS_PATH": str(cutlass_dir)}
+    if force_rebuild:
+        env["FORCE_REBUILD"] = "1"
 
     for rel_path, pkg_name in KERNEL_SPECS:
         sub_dir = repo_root / rel_path
         if not sub_dir.is_dir():
             raise FileNotFoundError(f"Kernel submodule directory not found: {sub_dir}")
 
-        existing_before = set(p.name for p in wheel_dir.glob("*.whl"))
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "wheel",
-                "--no-deps",
-                "--no-build-isolation",
-                "--ignore-requires-python",
-                "-w",
-                str(wheel_dir),
-                str(sub_dir),
-            ],
-            check=True,
-        )
-        existing_after = set(p.name for p in wheel_dir.glob("*.whl"))
-        new_wheels = sorted(existing_after - existing_before)
-        if not new_wheels:
-            raise RuntimeError(f"No wheel produced for {rel_path} ({pkg_name}).")
+        new_wheels, entries = _build_and_install_single_wheel(sub_dir, pkg_name, wheel_dir, env)
+        ok, err = _verify_single_kernel_subprocess(pkg_name)
 
-        for whl_name in new_wheels:
-            whl_path = wheel_dir / whl_name
-            built_wheels[whl_name] = {
-                "package": pkg_name,
-                "sha256": compute_sha256(whl_path),
-            }
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "install",
-                    "--no-deps",
-                    "--ignore-requires-python",
-                    "--force-reinstall",
-                    str(whl_path),
-                ],
-                check=True,
+        if not ok and not force_rebuild:
+            print(
+                f"[setup_env] {pkg_name}._C failed subprocess verification ({err}); "
+                "rebuilding with FORCE_REBUILD=1...",
+                file=sys.stderr,
             )
+            for whl_name in new_wheels:
+                (wheel_dir / whl_name).unlink(missing_ok=True)
+            retry_env = {**env, "FORCE_REBUILD": "1"}
+            new_wheels, entries = _build_and_install_single_wheel(sub_dir, pkg_name, wheel_dir, retry_env)
+            ok, err = _verify_single_kernel_subprocess(pkg_name)
+            if not ok:
+                raise RuntimeError(f"Failed to import {pkg_name}._C after FORCE_REBUILD=1: {err}")
+        elif not ok:
+            raise RuntimeError(f"Failed to import {pkg_name}._C after build: {err}")
+
+        built_wheels.update(entries)
 
     return built_wheels
 
@@ -155,6 +341,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=str, default="Configs/base_track_a.yaml")
     parser.add_argument("--wheel-dir", type=str, default=None, help="Directory to cache built/downloaded wheels.")
     parser.add_argument("--skip-build", action="store_true", help="Only inspect disk, GPU, and kernel imports.")
+    parser.add_argument("--skip-pip-deps", action="store_true", help="Skip editable LiveST and non-torch pip installs.")
     parser.add_argument("--force-rebuild", action="store_true", help="Rebuild wheels even if HF cache matches.")
     parser.add_argument("--no-upload", action="store_true", help="Do not upload newly built wheels to HF Hub.")
     return parser.parse_args()
@@ -187,6 +374,9 @@ def main() -> int:
         print(f"[setup_env] kernel_imports={json.dumps(imports)}")
         return 0
 
+    if not args.skip_pip_deps:
+        _ensure_project_packages(repo_root)
+
     if not gpu_info["cuda_available"]:
         print("[setup_env] No CUDA GPU detected; skipping CUDA kernel wheel build.")
         return 0
@@ -215,8 +405,15 @@ def main() -> int:
     # 3. Build from source in mandatory order if cache was not used.
     built_wheels: dict[str, Any] = {}
     if not used_cache:
+        cutlass_dir = ensure_shared_cutlass(repo_root)
+        print(f"[setup_env] Using shared CUTLASS at {cutlass_dir}")
         print("[setup_env] Building 4 CUDA kernel submodules...")
-        built_wheels = _build_and_install_wheels(repo_root, wheel_dir)
+        built_wheels = _build_and_install_wheels(
+            repo_root,
+            wheel_dir,
+            cutlass_dir=cutlass_dir,
+            force_rebuild=args.force_rebuild,
+        )
 
     # 4. Verify compiled `_C` extensions.
     imports = _verify_kernel_imports()

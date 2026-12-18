@@ -9,7 +9,10 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from varlen_convolution import images_to_varlen_patches
+try:
+    from varlen_convolution import images_to_varlen_patches
+except ImportError:
+    images_to_varlen_patches = None  # type: ignore[assignment]
 
 
 @dataclass
@@ -191,6 +194,10 @@ class VarlenSTVSRCollator:
         self.include_gt = bool(include_gt)
 
     def __call__(self, samples: Sequence[dict[str, Any]]) -> VarlenSTVSRBatch:
+        if images_to_varlen_patches is None:
+            raise ImportError(
+                "varlen_convolution is required for VarlenSTVSRCollator; run Scripts/setup_env.py first."
+            )
         if len(samples) == 0:
             raise ValueError("Cannot collate an empty batch of samples.")
 

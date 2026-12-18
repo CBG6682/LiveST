@@ -5,14 +5,16 @@ from __future__ import annotations
 import pytest
 import torch
 
-from LiveST.Data.collator import VarlenSTVSRBatch, VarlenSTVSRCollator
-
 try:
     from varlen_convolution import images_to_varlen_patches, varlen_patches_to_images
 
     HAS_VARLEN_CONV = True
 except ImportError:
+    images_to_varlen_patches = None  # type: ignore[assignment]
+    varlen_patches_to_images = None  # type: ignore[assignment]
     HAS_VARLEN_CONV = False
+
+from LiveST.Data.collator import VarlenSTVSRBatch, VarlenSTVSRCollator
 
 requires_cuda_kernels = pytest.mark.skipif(
     not (torch.cuda.is_available() and HAS_VARLEN_CONV),
