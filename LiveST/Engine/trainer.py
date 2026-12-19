@@ -136,6 +136,45 @@ class STVSRTrainer:
                 return True
         return False
 
+    def _save_checkpoint(
+        self,
+        slot: str,
+        sampler: Any | None,
+        sync_hf: bool,
+        resume_flag: bool,
+        fatal_hf: bool = False,
+    ) -> None:
+        """Save checkpoint locally first, then optionally sync to HuggingFace Hub safely."""
+        slot_dir = self.ckpt.save(
+            slot=slot,
+            model=self.model,
+            ema=self.ema,
+            optimizer=self.optimizer,
+            scheduler=self.scheduler,
+            scaler=self.scaler,
+            step=self.step,
+            epoch=self.epoch,
+            best_metric=self.best_metric,
+            sampler_state=sampler.state_dict() if sampler is not None else None,
+            sync_hf=False,
+            resume_flag=resume_flag,
+        )
+        if sync_hf and self.ckpt.hf is not None and self.ckpt.hf.enabled and self.ckpt.stage_rel_dir:
+            try:
+                self.ckpt.hf.upload_checkpoint(
+                    local_dir=slot_dir,
+                    stage_rel_dir=self.ckpt.stage_rel_dir,
+                    slot=slot,
+                    resume=resume_flag,
+                )
+            except Exception as exc:
+                if fatal_hf:
+                    raise
+                print(
+                    f"[warn] HF checkpoint upload failed for slot '{slot}' at step {self.step}: "
+                    f"{exc}. Local checkpoint is preserved at {slot_dir}."
+                )
+
     def fit(
         self,
         train_loader: Any,
@@ -295,42 +334,41 @@ class STVSRTrainer:
                     )
                     if val_psnr > self.best_metric:
                         self.best_metric = val_psnr
-                        self.ckpt.save(
+                        self._save_checkpoint(
                             slot="best",
-                            model=self.model,
-                            ema=self.ema,
-                            optimizer=self.optimizer,
-                            scheduler=self.scheduler,
-                            scaler=self.scaler,
-                            step=self.step,
-                            epoch=self.epoch,
-                            best_metric=self.best_metric,
-                            sampler_state=sampler.state_dict() if sampler is not None else None,
+                            sampler=sampler,
                             sync_hf=True,
                             resume_flag=not first_fresh_save,
+                            fatal_hf=False,
                         )
                         first_fresh_save = False
 
                 if tcfg.ckpt_every_steps > 0 and self.step % tcfg.ckpt_every_steps == 0:
                     now = time.monotonic()
                     do_sync = (now - last_hf_sync) >= sync_interval_s
-                    self.ckpt.save(
+                    self._save_checkpoint(
                         slot=f"step_{self.step:06d}",
-                        model=self.model,
-                        ema=self.ema,
-                        optimizer=self.optimizer,
-                        scheduler=self.scheduler,
-                        scaler=self.scaler,
-                        step=self.step,
-                        epoch=self.epoch,
-                        best_metric=self.best_metric,
-                        sampler_state=sampler.state_dict() if sampler is not None else None,
+                        sampler=sampler,
                         sync_hf=do_sync,
                         resume_flag=not first_fresh_save,
+                        fatal_hf=False,
                     )
                     if do_sync:
                         last_hf_sync = now
                         first_fresh_save = False
+
+                # Periodic wall-clock HF sync to preserve progress across session drops.
+                now_sync = time.monotonic()
+                if sync_interval_s > 0.0 and (now_sync - last_hf_sync) >= sync_interval_s:
+                    self._save_checkpoint(
+                        slot="last",
+                        sampler=sampler,
+                        sync_hf=True,
+                        resume_flag=not first_fresh_save,
+                        fatal_hf=False,
+                    )
+                    last_hf_sync = now_sync
+                    first_fresh_save = False
 
                 elapsed = time.monotonic() - start_time
                 if elapsed >= budget_s:
@@ -344,26 +382,19 @@ class STVSRTrainer:
                 if self.step >= target_steps:
                     break
 
-            if stopped_by_budget:
+            if stopped_by_budget or self.step >= target_steps:
                 break
             self.epoch += 1
             if sampler is not None and hasattr(sampler, "set_epoch"):
                 sampler.set_epoch(self.epoch, reset_cursor=True)
 
         # Always save final `last/` checkpoint and sync to HF if enabled.
-        self.ckpt.save(
+        self._save_checkpoint(
             slot="last",
-            model=self.model,
-            ema=self.ema,
-            optimizer=self.optimizer,
-            scheduler=self.scheduler,
-            scaler=self.scaler,
-            step=self.step,
-            epoch=self.epoch,
-            best_metric=self.best_metric,
-            sampler_state=sampler.state_dict() if sampler is not None else None,
+            sampler=sampler,
             sync_hf=True,
             resume_flag=not first_fresh_save,
+            fatal_hf=False,
         )
 
         peak_vram_mb = (
@@ -385,5 +416,17 @@ class STVSRTrainer:
             "history": self.history,
         }
         if completed:
-            self.ckpt.mark_stage_done(summary, sync_hf=True)
+            done_path = self.ckpt.mark_stage_done(summary, sync_hf=False)
+            if self.ckpt.hf is not None and self.ckpt.hf.enabled and self.ckpt.stage_rel_dir:
+                try:
+                    self.ckpt.hf.upload_file(
+                        done_path,
+                        f"{self.ckpt.stage_rel_dir}/done.json",
+                        commit_message=f"done: {self.ckpt.stage_rel_dir}",
+                    )
+                except Exception as exc:
+                    print(
+                        f"[warn] HF done.json upload failed for {self.ckpt.stage_rel_dir}: {exc}. "
+                        "Local done.json was saved."
+                    )
         return summary

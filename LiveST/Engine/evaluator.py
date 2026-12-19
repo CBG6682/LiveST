@@ -15,6 +15,8 @@ from LiveST.Data.collator import VarlenSTVSRCollator
 from LiveST.Utils.config import EvalConfig, ModelConfig
 from LiveST.Utils.metrics import LPIPSMetric, compute_psnr, compute_ssim, compute_warping_error
 
+_INDEPENDENT_TRIPLET_CLIPS = {"vimeo90k_test", "vimeo_medium"}
+
 
 class STVSREvaluator:
     """Evaluate a LiteST-K model at full resolution (`batch=1`) with `@torch.inference_mode()`."""
@@ -103,9 +105,12 @@ class STVSREvaluator:
         psnr_end: list[float] = []
         ssim_end: list[float] = []
         lpips_scores: list[float] = []
-        vis_records: list[dict[str, Any]] = []
-        clip_preds: dict[str, list[Tensor]] = {}
-        clip_gts: dict[str, list[Tensor]] = {}
+        vis_k = max(1, int(self.eval_cfg.vis_top_k))
+        best_vis: list[dict[str, Any]] = []
+        worst_vis: list[dict[str, Any]] = []
+        prev_pair: dict[str, tuple[Tensor, Tensor]] = {}
+        tof_sum: dict[str, float] = {}
+        tof_cnt: dict[str, int] = {}
 
         for idx in range(n_total):
             sample = dataset[idx]
@@ -132,32 +137,50 @@ class STVSREvaluator:
 
             if do_tof:
                 clip_name = str(sample.get("clip_name", "default"))
-                if clip_name not in clip_preds:
-                    clip_preds[clip_name] = [pred_t, pred_mid, pred_t1]
-                    clip_gts[clip_name] = [gt_t, gt_mid, gt_t1]
+                if clip_name in _INDEPENDENT_TRIPLET_CLIPS:
+                    err = compute_warping_error(
+                        [pred_t, pred_mid, pred_t1],
+                        [gt_t, gt_mid, gt_t1],
+                    )
+                    tof_sum[clip_name] = tof_sum.get(clip_name, 0.0) + 2.0 * err
+                    tof_cnt[clip_name] = tof_cnt.get(clip_name, 0) + 2
                 else:
-                    clip_preds[clip_name].extend([pred_mid, pred_t1])
-                    clip_gts[clip_name].extend([gt_mid, gt_t1])
+                    if clip_name not in prev_pair:
+                        err = compute_warping_error(
+                            [pred_t, pred_mid, pred_t1],
+                            [gt_t, gt_mid, gt_t1],
+                        )
+                    else:
+                        prev_pred, prev_gt = prev_pair[clip_name]
+                        err = compute_warping_error(
+                            [prev_pred, pred_mid, pred_t1],
+                            [prev_gt, gt_mid, gt_t1],
+                        )
+                    prev_pair[clip_name] = (pred_t1, gt_t1)
+                    tof_sum[clip_name] = tof_sum.get(clip_name, 0.0) + 2.0 * err
+                    tof_cnt[clip_name] = tof_cnt.get(clip_name, 0) + 2
 
             if collect_vis:
-                h_hr, w_hr = int(gt_mid.shape[1]), int(gt_mid.shape[2])
-                scale = 4 if self.model_cfg.track == "A" else 2
-                lr_mid = F.interpolate(
-                    gt_mid.unsqueeze(0),
-                    size=(h_hr // scale, w_hr // scale),
-                    mode="bicubic",
-                    align_corners=False,
-                    antialias=True,
-                ).clamp(0.0, 1.0)
-                lr_bic = F.interpolate(
-                    lr_mid,
-                    size=(h_hr, w_hr),
-                    mode="bicubic",
-                    align_corners=False,
-                    antialias=False,
-                ).squeeze(0).clamp(0.0, 1.0)
-                vis_records.append(
-                    {
+                want_best = len(best_vis) < vis_k or p_mid > float(best_vis[-1]["psnr"])
+                want_worst = len(worst_vis) < vis_k or p_mid < float(worst_vis[-1]["psnr"])
+                if want_best or want_worst:
+                    h_hr, w_hr = int(gt_mid.shape[1]), int(gt_mid.shape[2])
+                    scale = 4 if self.model_cfg.track == "A" else 2
+                    lr_mid = F.interpolate(
+                        gt_mid.unsqueeze(0),
+                        size=(h_hr // scale, w_hr // scale),
+                        mode="bicubic",
+                        align_corners=False,
+                        antialias=True,
+                    ).clamp(0.0, 1.0)
+                    lr_bic = F.interpolate(
+                        lr_mid,
+                        size=(h_hr, w_hr),
+                        mode="bicubic",
+                        align_corners=False,
+                        antialias=False,
+                    ).squeeze(0).clamp(0.0, 1.0)
+                    record: dict[str, Any] = {
                         "sample_id": str(sample.get("sample_id", f"s{idx:05d}")),
                         "psnr": p_mid,
                         "ssim": s_mid,
@@ -165,16 +188,32 @@ class STVSREvaluator:
                         "gt": gt_mid.cpu(),
                         "pred": pred_mid.cpu(),
                     }
-                )
+                    if want_best:
+                        best_vis.append(record)
+                        best_vis.sort(key=lambda r: float(r["psnr"]), reverse=True)
+                        del best_vis[vis_k:]
+                    if want_worst:
+                        worst_vis.append(record)
+                        worst_vis.sort(key=lambda r: float(r["psnr"]))
+                        del worst_vis[vis_k:]
 
         mean_tof = 0.0
-        if do_tof and clip_preds:
+        if do_tof and tof_sum:
             clip_tofs = [
-                compute_warping_error(clip_preds[name], clip_gts[name])
-                for name in clip_preds
-                if len(clip_preds[name]) >= 2
+                tof_sum[name] / tof_cnt[name]
+                for name in tof_sum
+                if tof_cnt[name] > 0
             ]
             mean_tof = float(sum(clip_tofs) / len(clip_tofs)) if clip_tofs else 0.0
+
+        vis_records: list[dict[str, Any]] = []
+        if collect_vis:
+            seen_ids: set[str] = set()
+            for rec in best_vis + worst_vis:
+                sid = str(rec["sample_id"])
+                if sid not in seen_ids:
+                    seen_ids.add(sid)
+                    vis_records.append(rec)
 
         metrics: dict[str, Any] = {
             "num_samples": n_total,

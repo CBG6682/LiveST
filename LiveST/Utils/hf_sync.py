@@ -7,12 +7,17 @@ import json
 import os
 import shutil
 import tempfile
+import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
 from LiveST.Utils.config import HFConfig
+
+_T = TypeVar("_T")
+_NON_RETRYABLE_ERRORS = (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError)
 
 
 def compute_sha256(file_path: str | Path, chunk_size: int = 1024 * 1024) -> str:
@@ -62,20 +67,50 @@ class HFStorageManager:
             raise RuntimeError("HFStorageManager is disabled via configuration.")
         return self._api
 
+    def _retry_call(
+        self,
+        fn: Callable[[], _T],
+        op_name: str,
+        max_retries: int = 3,
+        base_delay: float = 5.0,
+    ) -> _T:
+        """Execute a Hub call with exponential backoff on transient failures."""
+        for attempt in range(max_retries + 1):
+            try:
+                return fn()
+            except _NON_RETRYABLE_ERRORS:
+                raise
+            except Exception as exc:
+                if attempt >= max_retries:
+                    raise
+                delay = base_delay * (2 ** attempt)
+                print(
+                    f"[warn] HF {op_name} failed (attempt {attempt + 1}/{max_retries + 1}): "
+                    f"{exc}; retrying in {delay:.1f}s"
+                )
+                time.sleep(delay)
+        raise RuntimeError(f"Unreachable retry state for HF {op_name}")
+
     def ensure_repo(self) -> None:
         """Create the target HuggingFace repository if it does not yet exist."""
         api = self._require_api()
-        api.create_repo(
-            repo_id=self.repo_id,
-            repo_type=self.repo_type,
-            exist_ok=True,
+        self._retry_call(
+            lambda: api.create_repo(
+                repo_id=self.repo_id,
+                repo_type=self.repo_type,
+                exist_ok=True,
+            ),
+            op_name="ensure_repo",
         )
 
     def list_files(self, subdir: str = "") -> list[str]:
         """List repository files under `subdir` (relative to configured prefix)."""
         api = self._require_api()
         remote_prefix = self._remote_path(subdir)
-        all_files = api.list_repo_files(repo_id=self.repo_id, repo_type=self.repo_type)
+        all_files = self._retry_call(
+            lambda: api.list_repo_files(repo_id=self.repo_id, repo_type=self.repo_type),
+            op_name=f"list_files({remote_prefix or '/'})",
+        )
         if not remote_prefix:
             return list(all_files)
         prefix_slash = f"{remote_prefix}/"
@@ -103,12 +138,15 @@ class HFStorageManager:
             raise FileNotFoundError(f"Cannot upload missing file: {src}")
         sha256 = compute_sha256(src)
         remote = self._remote_path(remote_rel_path)
-        api.upload_file(
-            path_or_fileobj=str(src),
-            path_in_repo=remote,
-            repo_id=self.repo_id,
-            repo_type=self.repo_type,
-            commit_message=commit_message or f"upload: {remote}",
+        self._retry_call(
+            lambda: api.upload_file(
+                path_or_fileobj=str(src),
+                path_in_repo=remote,
+                repo_id=self.repo_id,
+                repo_type=self.repo_type,
+                commit_message=commit_message or f"upload: {remote}",
+            ),
+            op_name=f"upload_file({remote})",
         )
         return sha256
 
@@ -125,12 +163,15 @@ class HFStorageManager:
         dest.parent.mkdir(parents=True, exist_ok=True)
         remote = self._remote_path(remote_rel_path)
 
-        cached = hf_hub_download(
-            repo_id=self.repo_id,
-            repo_type=self.repo_type,
-            filename=remote,
-            token=self._token,
-            force_download=force,
+        cached = self._retry_call(
+            lambda: hf_hub_download(
+                repo_id=self.repo_id,
+                repo_type=self.repo_type,
+                filename=remote,
+                token=self._token,
+                force_download=force,
+            ),
+            op_name=f"download_file({remote})",
         )
         shutil.copy2(cached, dest)
 
@@ -157,14 +198,17 @@ class HFStorageManager:
         if not src.is_dir():
             raise NotADirectoryError(f"Cannot upload missing directory: {src}")
         remote = self._remote_path(remote_rel_dir)
-        api.upload_folder(
-            folder_path=str(src),
-            path_in_repo=remote,
-            repo_id=self.repo_id,
-            repo_type=self.repo_type,
-            commit_message=commit_message or f"upload folder: {remote}",
-            allow_patterns=allow_patterns,
-            ignore_patterns=ignore_patterns,
+        self._retry_call(
+            lambda: api.upload_folder(
+                folder_path=str(src),
+                path_in_repo=remote,
+                repo_id=self.repo_id,
+                repo_type=self.repo_type,
+                commit_message=commit_message or f"upload folder: {remote}",
+                allow_patterns=allow_patterns,
+                ignore_patterns=ignore_patterns,
+            ),
+            op_name=f"upload_folder({remote})",
         )
 
     def download_folder(
@@ -181,12 +225,15 @@ class HFStorageManager:
 
         patterns = [f"{remote}/**"] if not allow_patterns else [f"{remote}/{p}" for p in allow_patterns]
         with tempfile.TemporaryDirectory() as tmp_dir:
-            snapshot_download(
-                repo_id=self.repo_id,
-                repo_type=self.repo_type,
-                token=self._token,
-                allow_patterns=patterns,
-                local_dir=tmp_dir,
+            self._retry_call(
+                lambda: snapshot_download(
+                    repo_id=self.repo_id,
+                    repo_type=self.repo_type,
+                    token=self._token,
+                    allow_patterns=patterns,
+                    local_dir=tmp_dir,
+                ),
+                op_name=f"download_folder({remote})",
             )
             src_root = Path(tmp_dir) / remote
             if src_root.is_dir():

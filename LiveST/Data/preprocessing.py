@@ -314,7 +314,7 @@ def preprocess_vimeo1080p(
     codec: str = "jpeg95",
     val_videos: int = 10,
     max_shards: int = 10,
-    strides: tuple[int, ...] = (2, 4, 8),
+    strides: tuple[int, ...] = (1, 2),
     target_hw: tuple[int, int] = (720, 1280),
     max_val_shards: int = 1,
     max_triplets_per_video: int = 8,
@@ -345,6 +345,16 @@ def preprocess_vimeo1080p(
         stopped_early = False
         soft_budget_gb = budget_gb * soft_budget_ratio
         for shard_idx, remote_file in enumerate(shards):
+            if split_name == "train":
+                pre_used_gb = _dir_size_gb(out_path)
+                if pre_used_gb >= soft_budget_gb:
+                    print(
+                        f"[warn] Soft budget reached for vimeo1080p/{split_name} before downloading "
+                        f"{remote_file}: used {pre_used_gb:.2f} GiB >= {soft_budget_gb:.2f} GiB "
+                        f"({soft_budget_ratio:.0%} of {budget_gb:.2f} GiB); stopping early."
+                    )
+                    stopped_early = True
+                    break
             local_raw = Path(
                 hf_hub_download(
                     repo_id=repo_id,
@@ -399,8 +409,8 @@ def preprocess_vimeo1080p(
                 break
         return total_samples, total_videos, stopped_early
 
-    train_samples, train_videos, train_stopped = _process_split(train_shards, "train", video_limit=None)
     val_samples, val_videos_done, val_stopped = _process_split(val_shards, "val", video_limit=val_videos)
+    train_samples, train_videos, train_stopped = _process_split(train_shards, "train", video_limit=None)
     stopped_early_budget = train_stopped or val_stopped
     shutil.rmtree(tmp_path, ignore_errors=True)
 
@@ -567,7 +577,7 @@ def preprocess_video_folder(
     split_file: str | None = None,
     budget_gb: float = 5.0,
     codec: str = "jpeg95",
-    strides: tuple[int, ...] = (2, 4, 8),
+    strides: tuple[int, ...] = (1, 2),
     target_hw: tuple[int, int] = (720, 1280),
     val_ratio: float = 0.05,
     seed: int = 42,
