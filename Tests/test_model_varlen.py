@@ -28,7 +28,11 @@ requires_cuda_kernels = pytest.mark.skipif(
 )
 
 
-def _tiny_cfg(track: str = "A", decoder_mixer: str = "gdn_unidir") -> ModelConfig:
+def _tiny_cfg(
+    track: str = "A",
+    decoder_mixer: str = "gdn_bidir",
+    decoder_mixer_depth: int = 2,
+) -> ModelConfig:
     return ModelConfig(
         track=track,
         model_size="tiny",
@@ -39,6 +43,10 @@ def _tiny_cfg(track: str = "A", decoder_mixer: str = "gdn_unidir") -> ModelConfi
         num_heads_q=2,
         num_heads_kv=2,
         decoder_mixer=decoder_mixer,
+        decoder_mixer_depth=decoder_mixer_depth,
+        use_rope_2d=True,
+        use_frame_embed=True,
+        use_gated_mid_skip=True,
     )
 
 
@@ -56,7 +64,11 @@ def _make_triplet(h: int, w: int, seed: int = 0) -> dict[str, torch.Tensor]:
 def test_varlen_batch_parity_two_crops(track: str) -> None:
     """Packed 2-crop varlen batch output must match running each sample individually (FP16)."""
     torch.manual_seed(42)
-    model = build_litest_k(_tiny_cfg(track=track, decoder_mixer="gdn_unidir")).cuda().eval()
+    model = (
+        build_litest_k(_tiny_cfg(track=track, decoder_mixer="gdn_bidir", decoder_mixer_depth=2))
+        .cuda()
+        .eval()
+    )
     collator = VarlenSTVSRCollator(track=track, patch_size=4, dtype=torch.float16, include_gt=True)
 
     s1 = _make_triplet(128, 128, seed=10)
@@ -68,6 +80,24 @@ def test_varlen_batch_parity_two_crops(track: str) -> None:
 
         out_1 = model(collator([s1]).to("cuda"))
         out_2 = model(collator([s2]).to("cuda"))
+
+    # Verify precomputed 2D RoPE coordinates and KV frame IDs.
+    l_tr = int(b_packed.cu_tr[-1].item())
+    l_mid = int(b_packed.cu_mid_tr[-1].item())
+    l_kv = sum(((int(h) + 1) // 2) * ((int(w) + 1) // 2) for h, w in b_packed.hw_tr.tolist())
+    assert b_packed.coords_tr is not None
+    assert b_packed.coords_mid_tr is not None
+    assert b_packed.coords_kv is not None
+    assert b_packed.kv_frame_id is not None
+    assert b_packed.coords_tr.shape == (l_tr, 2)
+    assert b_packed.coords_tr.dtype == torch.float32
+    assert b_packed.coords_mid_tr.shape == (l_mid, 2)
+    assert b_packed.coords_mid_tr.dtype == torch.float32
+    assert b_packed.coords_kv.shape == (l_kv, 2)
+    assert b_packed.coords_kv.dtype == torch.float32
+    assert b_packed.kv_frame_id.shape == (l_kv,)
+    assert b_packed.kv_frame_id.dtype == torch.int64
+    assert set(b_packed.kv_frame_id.unique().tolist()).issubset({0, 1})
 
     n1 = int(b_packed.cu_hr_b[1].item())
     for name in ("pred_t", "pred_mid", "pred_t1"):
@@ -88,7 +118,11 @@ def test_varlen_batch_parity_two_crops(track: str) -> None:
 def test_gradient_flow_no_nan_inf(track: str) -> None:
     """Forward + backward in FP16 must produce finite gradients across learnable parameters."""
     torch.manual_seed(7)
-    model = build_litest_k(_tiny_cfg(track=track, decoder_mixer="gdn_unidir")).cuda().train()
+    model = (
+        build_litest_k(_tiny_cfg(track=track, decoder_mixer="gdn_bidir", decoder_mixer_depth=2))
+        .cuda()
+        .train()
+    )
     criterion = LiteSTKLoss(TrainConfig()).cuda()
     collator = VarlenSTVSRCollator(track=track, patch_size=4, dtype=torch.float16, include_gt=True)
 
@@ -100,14 +134,22 @@ def test_gradient_flow_no_nan_inf(track: str) -> None:
     assert torch.isfinite(loss), f"Non-finite loss: {logs}"
     loss.backward()
 
-    grad_count = 0
+    grad_names: set[str] = set()
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
         assert param.grad is not None, f"Missing gradient for parameter: {name}"
         assert torch.isfinite(param.grad).all(), f"Non-finite gradient for parameter: {name}"
-        grad_count += 1
-    assert grad_count > 0
+        grad_names.add(name)
+    assert len(grad_names) > 0
+    for expected in (
+        "interpolator.frame_emb.weight",
+        "mid_skip_gate.weight",
+        "mid_skip_gate.bias",
+    ):
+        assert expected in grad_names, f"Expected parameter missing from grad check: {expected}"
+    assert any(n.startswith("decoder.mixers.0.") for n in grad_names)
+    assert any(n.startswith("decoder.mixers.1.") for n in grad_names)
 
 
 @requires_cuda_kernels
@@ -142,8 +184,13 @@ def test_full_720p_single_sample_and_trunk_grid(track: str) -> None:
 
 def test_litestk_config_class_importable() -> None:
     """Lightweight CPU sanity check that ModelConfig (and LiteSTK when kernels exist) are wired cleanly."""
-    cfg = _tiny_cfg(track="A", decoder_mixer="gdn_unidir")
+    cfg = _tiny_cfg(track="A")
     assert cfg.c_t % 64 == 0
     assert cfg.c0 % 16 == 0
+    assert cfg.decoder_mixer == "gdn_bidir"
+    assert cfg.decoder_mixer_depth == 2
+    assert cfg.use_rope_2d is True
+    assert cfg.use_frame_embed is True
+    assert cfg.use_gated_mid_skip is True
     if HAS_ALL_KERNELS:
         assert LiteSTK is not None

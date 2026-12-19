@@ -9,8 +9,8 @@ import torch
 import torch.nn as nn
 
 from varlen_convolution import VarlenConv2d
-from varlen_transformer import VarlenCrossAttention1D
-from varlen_transformer.ops import varlen_cross_gqa_attention
+from varlen_transformer import RoPE2D, VarlenCrossAttention1D
+from varlen_transformer.ops import varlen_cross_gqa_attention, varlen_vision_sra_gqa
 
 from LiveST.Modules.norm_mlp import SwiGLUMLP, TimeEmbedding, VarlenRMSNorm
 
@@ -53,6 +53,10 @@ class _VarlenCrossBlock(nn.Module):
         cu_seqlens_k: Tensor,
         max_seqlen_q: int,
         max_seqlen_k: int,
+        cos_q: Tensor | None = None,
+        sin_q: Tensor | None = None,
+        cos_k: Tensor | None = None,
+        sin_k: Tensor | None = None,
     ) -> Tensor:
         """Refine intermediate query tokens using downsampled endpoint K/V tokens.
 
@@ -61,23 +65,48 @@ class _VarlenCrossBlock(nn.Module):
             kv: [L_kv, C_t] (fp16/fp32)
             cu_seqlens_q: [B+1] (int32)
             cu_seqlens_k: [B+1] (int32)
+            cos_q, sin_q, cos_k, sin_k: RoPE2D outputs (fp16) | None
         """
-        out = varlen_cross_gqa_attention(
-            x=self.norm_q(q).to(torch.float16).contiguous(),
-            context=self.norm_kv(kv).to(torch.float16).contiguous(),
-            w_q=self.cross_attn.q_proj.weight.to(torch.float16),
-            w_kv=self.cross_attn.kv_proj.weight.to(torch.float16),
-            w_out=self.cross_attn.out_proj.weight.to(torch.float16),
-            cu_seqlens_q=cu_seqlens_q.contiguous(),
-            cu_seqlens_k=cu_seqlens_k.contiguous(),
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            h_q=self.cross_attn.num_heads_q,
-            h_kv=self.cross_attn.num_heads_kv,
-            cos=None,
-            sin=None,
-            offsets=None,
-        )
+        if (
+            cos_q is not None
+            and sin_q is not None
+            and cos_k is not None
+            and sin_k is not None
+        ):
+            out = varlen_vision_sra_gqa(
+                x=self.norm_q(q).to(torch.float16).contiguous(),
+                x_sr=self.norm_kv(kv).to(torch.float16).contiguous(),
+                w_q=self.cross_attn.q_proj.weight.to(torch.float16),
+                w_kv=self.cross_attn.kv_proj.weight.to(torch.float16),
+                w_out=self.cross_attn.out_proj.weight.to(torch.float16),
+                cu_seqlens_q=cu_seqlens_q.contiguous(),
+                cu_seqlens_k=cu_seqlens_k.contiguous(),
+                cos_q=cos_q.to(torch.float16).contiguous(),
+                sin_q=sin_q.to(torch.float16).contiguous(),
+                cos_k=cos_k.to(torch.float16).contiguous(),
+                sin_k=sin_k.to(torch.float16).contiguous(),
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                h_q=self.cross_attn.num_heads_q,
+                h_kv=self.cross_attn.num_heads_kv,
+            )
+        else:
+            out = varlen_cross_gqa_attention(
+                x=self.norm_q(q).to(torch.float16).contiguous(),
+                context=self.norm_kv(kv).to(torch.float16).contiguous(),
+                w_q=self.cross_attn.q_proj.weight.to(torch.float16),
+                w_kv=self.cross_attn.kv_proj.weight.to(torch.float16),
+                w_out=self.cross_attn.out_proj.weight.to(torch.float16),
+                cu_seqlens_q=cu_seqlens_q.contiguous(),
+                cu_seqlens_k=cu_seqlens_k.contiguous(),
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                h_q=self.cross_attn.num_heads_q,
+                h_kv=self.cross_attn.num_heads_kv,
+                cos=None,
+                sin=None,
+                offsets=None,
+            )
         q = q + out.to(q.dtype)
         q = q + self.mlp(self.norm_mlp(q))
         return q
@@ -94,6 +123,8 @@ class VarlenTemporalInterpolator(nn.Module):
         num_heads_kv: int,
         mlp_ratio: float = 2.0,
         enable_t_embed: bool = False,
+        use_rope_2d: bool = True,
+        use_frame_embed: bool = True,
     ) -> None:
         super().__init__()
         if depth <= 0:
@@ -101,9 +132,15 @@ class VarlenTemporalInterpolator(nn.Module):
         self.dim = int(dim)
         self.depth = int(depth)
         self.enable_t_embed = bool(enable_t_embed)
+        self.use_rope_2d = bool(use_rope_2d)
+        self.use_frame_embed = bool(use_frame_embed)
 
         self.q_fuse = nn.Linear(2 * self.dim, self.dim, bias=False)
         self.t_embed = TimeEmbedding(self.dim) if self.enable_t_embed else None
+        self.rope_2d: RoPE2D | None = RoPE2D(head_dim=64) if self.use_rope_2d else None
+        self.frame_emb: nn.Embedding | None = (
+            nn.Embedding(2, self.dim) if self.use_frame_embed else None
+        )
         self.kv_down = VarlenConv2d(
             self.dim, self.dim, kernel_size=3, stride=2, dtype=torch.float32
         )
@@ -119,6 +156,12 @@ class VarlenTemporalInterpolator(nn.Module):
             ]
         )
         self.norm_out = VarlenRMSNorm(self.dim)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        """Initialize learned temporal frame embeddings."""
+        if self.frame_emb is not None:
+            nn.init.trunc_normal_(self.frame_emb.weight, std=0.02)
 
     def forward(
         self,
@@ -132,6 +175,9 @@ class VarlenTemporalInterpolator(nn.Module):
         max_seqlen_kv: int,
         t_vals: Tensor | None = None,
         batch_id_tr_mid: Tensor | None = None,
+        coords_q: Tensor | None = None,
+        coords_kv: Tensor | None = None,
+        kv_frame_id: Tensor | None = None,
     ) -> Tensor:
         """Interpolate midpoint trunk features from interleaved [t, t+1] endpoints.
 
@@ -143,6 +189,9 @@ class VarlenTemporalInterpolator(nn.Module):
             cu_mid_tr: [B+1] (int32)
             t_vals: [B] (fp32) | None
             batch_id_tr_mid: [L_mid] (int64) | None
+            coords_q: [L_mid, 2] (fp32) | None
+            coords_kv: [L_kv, 2] (fp32) | None
+            kv_frame_id: [L_kv] (int64) | None
             returns: f_mid: [L_mid, C_t] (same dtype as f_all)
         """
         l_mid = idx_tr_t.shape[0]
@@ -161,7 +210,17 @@ class VarlenTemporalInterpolator(nn.Module):
         # Downsample K/V spatially; striding cu_kv by 2 pairs (t, t+1) zero-copy.
         kv_tokens, cu_kv, _ = self.kv_down(f_all, cu_tr, hw_tr)
         kv_tokens = kv_tokens.to(q.dtype)
+        if self.frame_emb is not None and kv_frame_id is not None:
+            kv_tokens = kv_tokens + self.frame_emb(kv_frame_id).to(kv_tokens.dtype)
         cu_k = cu_kv[::2]
+
+        cos_q: Tensor | None = None
+        sin_q: Tensor | None = None
+        cos_k: Tensor | None = None
+        sin_k: Tensor | None = None
+        if self.rope_2d is not None and coords_q is not None and coords_kv is not None:
+            cos_q, sin_q = self.rope_2d(coords_q, dtype=torch.float16)
+            cos_k, sin_k = self.rope_2d(coords_kv, dtype=torch.float16)
 
         for block in self.blocks:
             q = block(
@@ -171,5 +230,9 @@ class VarlenTemporalInterpolator(nn.Module):
                 cu_seqlens_k=cu_k,
                 max_seqlen_q=max_seqlen_tr,
                 max_seqlen_k=max_seqlen_kv,
+                cos_q=cos_q,
+                sin_q=sin_q,
+                cos_k=cos_k,
+                sin_k=sin_k,
             )
         return self.norm_out(q)

@@ -71,6 +71,12 @@ class VarlenSTVSRBatch:
     gt_lr_mid: Tensor | None = None
     cu_lr_mid: Tensor | None = None
 
+    # Precomputed 2D RoPE coordinates and KV frame IDs (zero-sync CPU metadata).
+    coords_tr: Tensor | None = None
+    coords_mid_tr: Tensor | None = None
+    coords_kv: Tensor | None = None
+    kv_frame_id: Tensor | None = None
+
     def to(self, device: torch.device | str, non_blocking: bool = False) -> VarlenSTVSRBatch:
         """Move all tensor fields in the batch to `device`."""
         kwargs: dict[str, Any] = {}
@@ -161,6 +167,14 @@ def _compute_trunk_hw(hw_lr_patch: tuple[int, int], track: Literal["A", "B"]) ->
         return h_p, w_p
     # Track B uses stride=2, kernel=3, padding=1 -> ceil(h/2).
     return (h_p + 1) // 2, (w_p + 1) // 2
+
+
+def _build_grid_coords_2d(h: int, w: int, scale: float = 1.0) -> Tensor:
+    """Build row-major `[h * w, 2]` float32 `(y, x)` coordinates on a 2D patch grid."""
+    ys = torch.arange(h, dtype=torch.float32) * scale
+    xs = torch.arange(w, dtype=torch.float32) * scale
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    return torch.stack((gy, gx), dim=-1).reshape(h * w, 2).contiguous()
 
 
 # --- Collator & GPU Prefetcher ---
@@ -315,6 +329,28 @@ class VarlenSTVSRCollator:
         ]
         batch_id_tr_mid = torch.cat(batch_id_chunks, dim=0)
 
+        # Precomputed 2D RoPE coordinates and KV frame IDs (row-major, zero-sync CPU tensors).
+        coords_tr = torch.cat(
+            [_build_grid_coords_2d(ht, wt, scale=1.0) for ht, wt in hw_tr_list], dim=0
+        ).contiguous()
+        coords_mid_tr = torch.cat(
+            [
+                _build_grid_coords_2d(hw_tr_list[2 * i][0], hw_tr_list[2 * i][1], scale=1.0)
+                for i in range(num_b)
+            ],
+            dim=0,
+        ).contiguous()
+        coords_kv_chunks: list[Tensor] = []
+        kv_frame_id_chunks: list[Tensor] = []
+        for i in range(num_2b):
+            hk = (hw_tr_list[i][0] + 1) // 2
+            wk = (hw_tr_list[i][1] + 1) // 2
+            # Scale 2.0 aligns KV token coordinates with the center of stride-2 kernel (k=3, pad=1).
+            coords_kv_chunks.append(_build_grid_coords_2d(hk, wk, scale=2.0))
+            kv_frame_id_chunks.append(torch.full((hk * wk,), i % 2, dtype=torch.int64))
+        coords_kv = torch.cat(coords_kv_chunks, dim=0).contiguous()
+        kv_frame_id = torch.cat(kv_frame_id_chunks, dim=0).contiguous()
+
         # Attention max sequence lengths (zero-sync Python ints).
         max_seqlen_tr = max(tr_lens_2b)
         kv_pair_lens = [
@@ -382,6 +418,10 @@ class VarlenSTVSRCollator:
             gt_t1=gt_t1,
             gt_lr_mid=gt_lr_mid,
             cu_lr_mid=cu_lr_mid if has_gt else None,
+            coords_tr=coords_tr,
+            coords_mid_tr=coords_mid_tr,
+            coords_kv=coords_kv,
+            kv_frame_id=kv_frame_id,
         )
 
 

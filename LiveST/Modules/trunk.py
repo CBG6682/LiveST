@@ -9,8 +9,8 @@ import torch
 import torch.nn as nn
 
 from varlen_convolution import ConvMeta, build_meta
-from varlen_transformer import RoPE1D, VarlenSelfAttention1D
-from varlen_transformer.ops import varlen_gqa_attention
+from varlen_transformer import RoPE1D, RoPE2D, VarlenSelfAttention1D
+from varlen_transformer.ops import varlen_gqa_attention, varlen_vision_self_gqa
 
 from LiveST.Modules.norm_mlp import SwiGLUMLP, VarlenPEG, VarlenRMSNorm
 
@@ -64,6 +64,8 @@ class VarlenTrunkBlock(nn.Module):
         max_seqlen: int,
         rope_1d: RoPE1D | None = None,
         conv_meta: ConvMeta | None = None,
+        cos_2d: Tensor | None = None,
+        sin_2d: Tensor | None = None,
     ) -> Tensor:
         """Apply one trunk block over packed 2D feature tokens.
 
@@ -71,6 +73,7 @@ class VarlenTrunkBlock(nn.Module):
             x: [L_tr, C_t] (fp16/fp32) -> [L_tr, C_t] (same dtype as x)
             cu_seqlens: [2B+1] (int32)
             grid_hw: [2B, 2] (int32)
+            cos_2d, sin_2d: [L_tr, d_h/2] or RoPE2D output (fp16) | None
         """
         if x.shape[0] == 0:
             return x
@@ -79,24 +82,37 @@ class VarlenTrunkBlock(nn.Module):
         if self.attn is not None and self.norm1 is not None:
             x_q = self.norm1(x).to(torch.float16).contiguous()
             cu_q = cu_seqlens.contiguous()
-            cos, sin = (
-                rope_1d.get_cos_sin(seq_len=max_seqlen, device=x_q.device, dtype=torch.float16)
-                if rope_1d is not None
-                else (None, None)
-            )
-            attn_out = varlen_gqa_attention(
-                x=x_q,
-                w_qkv=self.attn.qkv_proj.weight.to(torch.float16),
-                w_out=self.attn.out_proj.weight.to(torch.float16),
-                cu_seqlens_q=cu_q,
-                max_seqlen_q=max_seqlen,
-                h_q=self.attn.num_heads_q,
-                h_kv=self.attn.num_heads_kv,
-                cos=cos,
-                sin=sin,
-                is_causal=self.attn.is_causal,
-                offsets=None,
-            )
+            if cos_2d is not None and sin_2d is not None:
+                attn_out = varlen_vision_self_gqa(
+                    x=x_q,
+                    w_qkv=self.attn.qkv_proj.weight.to(torch.float16),
+                    w_out=self.attn.out_proj.weight.to(torch.float16),
+                    cu_seqlens=cu_q,
+                    cos=cos_2d.to(torch.float16).contiguous(),
+                    sin=sin_2d.to(torch.float16).contiguous(),
+                    max_seqlen=max_seqlen,
+                    h_q=self.attn.num_heads_q,
+                    h_kv=self.attn.num_heads_kv,
+                )
+            else:
+                cos, sin = (
+                    rope_1d.get_cos_sin(seq_len=max_seqlen, device=x_q.device, dtype=torch.float16)
+                    if rope_1d is not None
+                    else (None, None)
+                )
+                attn_out = varlen_gqa_attention(
+                    x=x_q,
+                    w_qkv=self.attn.qkv_proj.weight.to(torch.float16),
+                    w_out=self.attn.out_proj.weight.to(torch.float16),
+                    cu_seqlens_q=cu_q,
+                    max_seqlen_q=max_seqlen,
+                    h_q=self.attn.num_heads_q,
+                    h_kv=self.attn.num_heads_kv,
+                    cos=cos,
+                    sin=sin,
+                    is_causal=self.attn.is_causal,
+                    offsets=None,
+                )
             x = x + attn_out.to(x.dtype)
         x = x + self.mlp(self.norm2(x))
         return x
@@ -115,6 +131,7 @@ class VarlenTrunk(nn.Module):
         use_peg: bool = True,
         peg_every_n: int = 2,
         use_attn: bool = True,
+        use_rope_2d: bool = True,
     ) -> None:
         super().__init__()
         if depth <= 0:
@@ -124,6 +141,10 @@ class VarlenTrunk(nn.Module):
 
         self.dim = int(dim)
         self.depth = int(depth)
+        self.use_rope_2d = bool(use_rope_2d)
+        self.rope_2d: RoPE2D | None = (
+            RoPE2D(head_dim=64) if (self.use_rope_2d and use_attn) else None
+        )
         self.blocks = nn.ModuleList(
             [
                 VarlenTrunkBlock(
@@ -146,6 +167,7 @@ class VarlenTrunk(nn.Module):
         cu_seqlens: Tensor,
         grid_hw: Tensor,
         max_seqlen: int,
+        coords: Tensor | None = None,
     ) -> Tensor:
         """Run the stacked varlen trunk encoder.
 
@@ -153,10 +175,15 @@ class VarlenTrunk(nn.Module):
             x: [L_tr, C_t] (fp16/fp32) -> [L_tr, C_t] (same dtype as x)
             cu_seqlens: [2B+1] (int32)
             grid_hw: [2B, 2] (int32)
+            coords: [L_tr, 2] (fp32) | None
         """
         if x.shape[0] == 0:
             return x
         conv_meta = build_meta(cu_seqlens, grid_hw, stride=1) if self.has_any_peg else None
+        cos_2d: Tensor | None = None
+        sin_2d: Tensor | None = None
+        if self.rope_2d is not None and coords is not None:
+            cos_2d, sin_2d = self.rope_2d(coords, dtype=torch.float16)
         for block in self.blocks:
             x = block(
                 x,
@@ -165,5 +192,7 @@ class VarlenTrunk(nn.Module):
                 max_seqlen=max_seqlen,
                 rope_1d=None,
                 conv_meta=conv_meta,
+                cos_2d=cos_2d,
+                sin_2d=sin_2d,
             )
         return self.norm_out(x)

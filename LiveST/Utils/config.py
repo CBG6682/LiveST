@@ -32,12 +32,16 @@ class ModelConfig:
     use_peg: bool = True
     peg_every_n: int = 2
     use_trunk_attn: bool = True
-    decoder_mixer: Literal["none", "attn", "gdn_unidir", "gdn_bidir"] = "gdn_unidir"
+    decoder_mixer: Literal["none", "attn", "gdn_unidir", "gdn_bidir"] = "gdn_bidir"
+    decoder_mixer_depth: int = 2
     decoder_mixer_hi_res: bool = False
     decoder_mixer_hi_res_dim: int = 48
     track_a_upsample: Literal["r2_x2", "r4"] = "r2_x2"
     use_aux_lr_head: bool = True
     enable_t_embed: bool = False
+    use_rope_2d: bool = True
+    use_frame_embed: bool = True
+    use_gated_mid_skip: bool = True
 
 
 @dataclass
@@ -219,6 +223,10 @@ def validate_config(cfg: ExperimentConfig) -> None:
     if m.decoder_mixer == "attn" and m.c0 % 64 != 0:
         raise ValueError(
             f"model.decoder_mixer='attn' requires model.c0 ({m.c0}) to be divisible by 64."
+        )
+    if m.decoder_mixer_depth <= 0:
+        raise ValueError(
+            f"model.decoder_mixer_depth ({m.decoder_mixer_depth}) must be positive."
         )
     if m.patch_size != 4:
         raise ValueError(f"model.patch_size ({m.patch_size}) must be 4.")

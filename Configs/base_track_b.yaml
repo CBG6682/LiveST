@@ -20,12 +20,16 @@ model:
   use_peg: true
   peg_every_n: 2
   use_trunk_attn: true
-  decoder_mixer: gdn_unidir
+  decoder_mixer: gdn_bidir
+  decoder_mixer_depth: 2
   decoder_mixer_hi_res: false
   decoder_mixer_hi_res_dim: 48
   track_a_upsample: r2_x2
   use_aux_lr_head: true
   enable_t_embed: false
+  use_rope_2d: true
+  use_frame_embed: true
+  use_gated_mid_skip: true
 
 data:
   stage1_dataset: bijinc/vimeo-90k-medium

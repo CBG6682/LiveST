@@ -172,7 +172,8 @@ class VarlenSharedDecoder(nn.Module):
         track: Literal["A", "B"],
         use_skip: bool = True,
         skip_fuse: Literal["add", "concat"] = "add",
-        mixer_type: str = "gdn_unidir",
+        mixer_type: str = "gdn_bidir",
+        mixer_depth: int = 2,
         mixer_hi_res: bool = False,
         track_a_upsample: Literal["r2_x2", "r4"] = "r2_x2",
         in_patch_channels: int = 48,
@@ -186,6 +187,8 @@ class VarlenSharedDecoder(nn.Module):
             raise ValueError(
                 f"track_a_upsample must be 'r2_x2' or 'r4', got {track_a_upsample!r}."
             )
+        if mixer_depth <= 0:
+            raise ValueError(f"mixer_depth must be positive, got {mixer_depth}.")
         if c0 % 16 != 0 or in_patch_channels % 16 != 0:
             raise ValueError(
                 f"c0 ({c0}) and in_patch_channels ({in_patch_channels}) must be multiples of 16."
@@ -197,6 +200,7 @@ class VarlenSharedDecoder(nn.Module):
         self.use_skip = bool(use_skip)
         self.skip_fuse = skip_fuse
         self.mixer_type = mixer_type
+        self.mixer_depth = int(mixer_depth)
         self.mixer_hi_res = bool(mixer_hi_res)
         self.track_a_upsample = track_a_upsample
         self.in_patch_channels = int(in_patch_channels)
@@ -224,7 +228,7 @@ class VarlenSharedDecoder(nn.Module):
                 dtype=torch.float32,
             )
             self.ps1 = VarlenPixelShuffle(upscale_factor=4)
-            self.mixer = None
+            self.mixers = nn.ModuleList()
             self.refine = None
             self.refine_act = None
             self.up_conv2 = None
@@ -234,7 +238,15 @@ class VarlenSharedDecoder(nn.Module):
                 self.c_t, 4 * self.c0, kernel_size=3, stride=1, dtype=torch.float32
             )
             self.ps1 = VarlenPixelShuffle(upscale_factor=2)
-            self.mixer = VarlenDecoderMixer(self.c0, mixer_type, layer_idx=0)
+            if mixer_type == "none":
+                self.mixers = nn.ModuleList()
+            else:
+                self.mixers = nn.ModuleList(
+                    [
+                        VarlenDecoderMixer(self.c0, mixer_type, layer_idx=i)
+                        for i in range(self.mixer_depth)
+                    ]
+                )
             self.refine = VarlenConv2d(
                 self.c0, self.c0, kernel_size=3, stride=1, dtype=torch.float32
             )
@@ -323,19 +335,20 @@ class VarlenSharedDecoder(nn.Module):
             x = self._fuse_skip(x, s_stem_3b)
 
         x = x.to(f_3b.dtype)
-        if self.mixer is not None:
+        if len(self.mixers) > 0:
             active_cache = (
                 self._infer_scan_cache
                 if torch.is_inference_mode_enabled()
                 else self.scan_cache
             )
-            x = self.mixer(
-                x,
-                cu_seqlens=cu_mid,
-                grid_hw=hw_mid,
-                max_seqlen=max_seqlen_mixer,
-                scan_cache=active_cache,
-            )
+            for mixer in self.mixers:
+                x = mixer(
+                    x,
+                    cu_seqlens=cu_mid,
+                    grid_hw=hw_mid,
+                    max_seqlen=max_seqlen_mixer,
+                    scan_cache=active_cache,
+                )
 
         assert self.refine is not None and self.refine_act is not None
         assert self.up_conv2 is not None and self.ps2 is not None

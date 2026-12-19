@@ -85,6 +85,7 @@ class LiteSTK(nn.Module):
             use_peg=cfg.use_peg,
             peg_every_n=cfg.peg_every_n,
             use_attn=cfg.use_trunk_attn,
+            use_rope_2d=cfg.use_rope_2d,
         )
 
         # --- Cross-Attention Temporal Interpolator (B midpoint frames) ---
@@ -95,6 +96,8 @@ class LiteSTK(nn.Module):
             num_heads_kv=cfg.num_heads_kv,
             mlp_ratio=cfg.mlp_ratio,
             enable_t_embed=cfg.enable_t_embed,
+            use_rope_2d=cfg.use_rope_2d,
+            use_frame_embed=cfg.use_frame_embed,
         )
 
         # --- Shared 3B Decoder ---
@@ -105,9 +108,17 @@ class LiteSTK(nn.Module):
             use_skip=cfg.use_skip,
             skip_fuse=cfg.skip_fuse,
             mixer_type=cfg.decoder_mixer,
+            mixer_depth=cfg.decoder_mixer_depth,
             mixer_hi_res=cfg.decoder_mixer_hi_res,
             track_a_upsample=cfg.track_a_upsample,
             in_patch_channels=cfg.in_patch_channels,
+        )
+
+        # --- Motion-Aware Gated Midpoint Skip ---
+        self.mid_skip_gate: nn.Linear | None = (
+            nn.Linear(3 * cfg.c0, 2 * cfg.c0, bias=True)
+            if (cfg.use_skip and cfg.use_gated_mid_skip)
+            else None
         )
 
         # --- Training-only Auxiliary LR Midpoint Head ---
@@ -137,6 +148,13 @@ class LiteSTK(nn.Module):
         if isinstance(self.stem_refine, VarlenConv2d):
             self.stem_refine.reset_parameters()
         self.track_entry.reset_parameters()
+
+        # Re-init mid_skip_gate to zero after the nn.Linear loop so sigmoid(0) = 0.5 at step 0.
+        if self.mid_skip_gate is not None:
+            nn.init.zeros_(self.mid_skip_gate.weight)
+            nn.init.zeros_(self.mid_skip_gate.bias)
+        if hasattr(self.interpolator, "reset_parameters"):
+            self.interpolator.reset_parameters()
 
         # Re-apply ICNR initialization on sub-pixel upsampling convolutions last.
         self.decoder.reset_parameters()
@@ -174,6 +192,7 @@ class LiteSTK(nn.Module):
             cu_seqlens=cu_tr,
             grid_hw=hw_tr,
             max_seqlen=batch.max_seqlen_tr,
+            coords=batch.coords_tr,
         )
 
         # 4. Cross-attention temporal interpolation for B midpoint frames.
@@ -188,6 +207,9 @@ class LiteSTK(nn.Module):
             max_seqlen_kv=batch.max_seqlen_kv,
             t_vals=batch.t_vals if self.enable_t_embed else None,
             batch_id_tr_mid=batch.batch_id_tr_mid if self.enable_t_embed else None,
+            coords_q=batch.coords_mid_tr,
+            coords_kv=batch.coords_kv,
+            kv_frame_id=batch.kv_frame_id,
         )
 
         # 5. Interpolate stem skip features for the B midpoint frames and pack 3B.
@@ -195,7 +217,19 @@ class LiteSTK(nn.Module):
         if self.cfg.use_skip:
             s_stem_t = s_stem.index_select(0, batch.idx_lr_t)
             s_stem_t1 = s_stem.index_select(0, batch.idx_lr_t1)
-            if self.enable_t_embed:
+            if self.mid_skip_gate is not None:
+                gate_in = torch.cat([s_stem_t, s_stem_t1, (s_stem_t1 - s_stem_t).abs()], dim=-1)
+                g_t, g_t1 = (
+                    torch.sigmoid(self.mid_skip_gate(gate_in)).to(s_stem_t.dtype).chunk(2, dim=-1)
+                )
+                if self.enable_t_embed:
+                    t_stem = batch.t_per_tok_stem.to(s_stem_t.dtype)
+                    s_stem_mid = (2.0 * (1.0 - t_stem) * g_t) * s_stem_t + (
+                        2.0 * t_stem * g_t1
+                    ) * s_stem_t1
+                else:
+                    s_stem_mid = g_t * s_stem_t + g_t1 * s_stem_t1
+            elif self.enable_t_embed:
                 t_stem = batch.t_per_tok_stem.to(s_stem_t.dtype)
                 s_stem_mid = (1.0 - t_stem) * s_stem_t + t_stem * s_stem_t1
             else:

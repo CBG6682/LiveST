@@ -223,6 +223,9 @@ def profile_litest_k_complexity(
     p_ip_tot = p_ip_q + p_ip_kv + c_t  # norm_out
     m_ip_tot = m_ip_q + m_ip_kv
 
+    if cfg.use_frame_embed:
+        p_ip_tot += 2 * c_t
+
     if cfg.enable_t_embed:
         num_freqs = 32
         p_te = (2 * num_freqs * c_t + c_t) + (c_t * c_t + c_t)
@@ -246,6 +249,10 @@ def profile_litest_k_complexity(
 
     # 5. Shared 3B Decoder (3 frames).
     p_dec_tot, m_dec_tot = 0, 0
+    if cfg.use_skip and cfg.use_gated_mid_skip:
+        p_gate, m_gate = _linear_stats(n_stem, 3 * c0, 2 * c0, bias=True)
+        p_dec_tot += p_gate
+        m_dec_tot += m_gate
     if cfg.use_skip:
         if active_track == "A":
             if cfg.skip_fuse == "concat":
@@ -271,6 +278,7 @@ def profile_litest_k_complexity(
         p_dec_tot += p_u1
         m_dec_tot += m_u1
 
+        mixer_depth = max(1, int(cfg.decoder_mixer_depth))
         if cfg.decoder_mixer == "attn":
             n_heads = max(1, c0 // 64)
             p_mx, m_mx = _self_attn_stats(
@@ -281,16 +289,16 @@ def profile_litest_k_complexity(
                 num_heads_kv=n_heads,
                 head_dim=64,
             )
-            p_dec_tot += p_mx + c0
-            m_dec_tot += m_mx
+            p_dec_tot += mixer_depth * (p_mx + c0)
+            m_dec_tot += mixer_depth * m_mx
         elif cfg.decoder_mixer in ("gdn_unidir", "gdn_bidir"):
             p_mx, m_mx = _vision_gdn_stats(
                 n_tokens=3 * n_dec,
                 dim=c0,
                 bidirectional=(cfg.decoder_mixer == "gdn_bidir"),
             )
-            p_dec_tot += p_mx + c0
-            m_dec_tot += m_mx
+            p_dec_tot += mixer_depth * (p_mx + c0)
+            m_dec_tot += mixer_depth * m_mx
 
         p_rf, m_rf = _conv_stats(3 * n_dec, c0, c0, 3)
         p_u2, m_u2 = _conv_stats(3 * n_dec, c0, 4 * c_in, 5)
@@ -314,6 +322,7 @@ def profile_litest_k_complexity(
         "track": active_track,
         "model_size": cfg.model_size,
         "decoder_mixer": cfg.decoder_mixer,
+        "decoder_mixer_depth": cfg.decoder_mixer_depth,
         "lr_hw": [h_lr, w_lr],
         "hr_hw": [h_hr, w_hr],
         "trunk_hw": [h_tr, w_tr],

@@ -252,8 +252,8 @@ def _step_6_model_parity_and_complexity(cfg: ExperimentConfig, device: torch.dev
     return {
         "status": "PASS",
         **parity_diffs,
-        "params_m": round(comp_a["total_params"] / 1e6, 3),
-        "gmacs_track_a": round(comp_a["total_macs"] / 1e9, 3),
+        "params_m": round(comp_a["params"] / 1e6, 3),
+        "gmacs_track_a": round(comp_a["macs"] / 1e9, 3),
     }
 
 
