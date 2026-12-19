@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+import math
+from typing import TYPE_CHECKING, Callable, Literal
 
 import torch
 import torch.nn as nn
@@ -24,6 +25,17 @@ _UNIDIR_SCAN_SCHEDULE: tuple[ScanMode, ...] = (
     ScanMode.ZIGZAG_DIAG_MAIN_FWD,
     ScanMode.ZIGZAG_DIAG_ANTI_FWD,
 )
+
+
+def _make_fan_in_kaiming_init(scale: float = 1.0) -> Callable[[Tensor], Tensor]:
+    """Build an initializer using fan_in = shape[0] for VarlenConv2d 2D weight layout (k^2*C_in, C_out)."""
+
+    def _init(t: Tensor) -> Tensor:
+        fan_in = max(1, int(t.shape[0]))
+        std = scale * math.sqrt(2.0 / fan_in)
+        return nn.init.normal_(t, mean=0.0, std=std)
+
+    return _init
 
 
 class VarlenDecoderMixer(nn.Module):
@@ -239,13 +251,25 @@ class VarlenSharedDecoder(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        """Apply ICNR initialization to all sub-pixel upsampling convolutions."""
+        """Apply fan-in-correct ICNR initialization to sub-pixel upsampling convolutions."""
         if self.track == "A" and self.track_a_upsample == "r4":
-            icnr_init_(self.up_conv1, upscale_factor=4)
+            icnr_init_(
+                self.up_conv1,
+                upscale_factor=4,
+                initializer=_make_fan_in_kaiming_init(0.1),
+            )
         else:
-            icnr_init_(self.up_conv1, upscale_factor=2)
+            icnr_init_(
+                self.up_conv1,
+                upscale_factor=2,
+                initializer=_make_fan_in_kaiming_init(1.0),
+            )
             if self.up_conv2 is not None:
-                icnr_init_(self.up_conv2, upscale_factor=2)
+                icnr_init_(
+                    self.up_conv2,
+                    upscale_factor=2,
+                    initializer=_make_fan_in_kaiming_init(0.1),
+                )
 
     def _fuse_skip(self, feat: Tensor, skip: Tensor | None) -> Tensor:
         if not self.use_skip or skip is None:
@@ -362,9 +386,17 @@ class AuxLRHead(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        """Apply ICNR initialization for Track B sub-pixel upsampling."""
+        """Apply scaled fan-in-correct initialization for Track B and Track A aux heads."""
         if self.up_conv is not None:
-            icnr_init_(self.up_conv, upscale_factor=2)
+            icnr_init_(
+                self.up_conv,
+                upscale_factor=2,
+                initializer=_make_fan_in_kaiming_init(0.1),
+            )
+        elif self.conv is not None:
+            init_fn = _make_fan_in_kaiming_init(0.1)
+            with torch.no_grad():
+                init_fn(self.conv.weight)
 
     def forward(
         self,

@@ -195,11 +195,14 @@ class STVSRTrainer:
                     self.scaler.unscale_(self.optimizer)
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=float(tcfg.grad_clip))
 
+                scale_before = self.scaler.get_scale() if self.use_cuda else 1.0
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
                 self.optimizer.zero_grad(set_to_none=True)
-                self.scheduler.step()
-                self.ema.update(self.model)
+                step_skipped = self.use_cuda and (self.scaler.get_scale() < scale_before)
+                if not step_skipped:
+                    self.scheduler.step()
+                    self.ema.update(self.model)
 
                 self.step += 1
                 lr_now = float(self.optimizer.param_groups[0]["lr"])
