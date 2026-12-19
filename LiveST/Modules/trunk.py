@@ -10,6 +10,7 @@ import torch.nn as nn
 
 from varlen_convolution import ConvMeta, build_meta
 from varlen_transformer import RoPE1D, VarlenSelfAttention1D
+from varlen_transformer.ops import varlen_gqa_attention
 
 from LiveST.Modules.norm_mlp import SwiGLUMLP, VarlenPEG, VarlenRMSNorm
 
@@ -76,12 +77,27 @@ class VarlenTrunkBlock(nn.Module):
         if self.peg is not None:
             x = self.peg(x, cu_seqlens, grid_hw, meta=conv_meta)
         if self.attn is not None and self.norm1 is not None:
-            x = x + self.attn(
-                self.norm1(x),
-                cu_seqlens=cu_seqlens,
-                max_seqlen=max_seqlen,
-                rope_1d=rope_1d,
+            x_q = self.norm1(x).to(torch.float16).contiguous()
+            cu_q = cu_seqlens.contiguous()
+            cos, sin = (
+                rope_1d.get_cos_sin(seq_len=max_seqlen, device=x_q.device, dtype=torch.float16)
+                if rope_1d is not None
+                else (None, None)
             )
+            attn_out = varlen_gqa_attention(
+                x=x_q,
+                w_qkv=self.attn.qkv_proj.weight.to(torch.float16),
+                w_out=self.attn.out_proj.weight.to(torch.float16),
+                cu_seqlens_q=cu_q,
+                max_seqlen_q=max_seqlen,
+                h_q=self.attn.num_heads_q,
+                h_kv=self.attn.num_heads_kv,
+                cos=cos,
+                sin=sin,
+                is_causal=self.attn.is_causal,
+                offsets=None,
+            )
+            x = x + attn_out.to(x.dtype)
         x = x + self.mlp(self.norm2(x))
         return x
 

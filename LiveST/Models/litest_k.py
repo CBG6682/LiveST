@@ -55,11 +55,12 @@ class LiteSTK(nn.Module):
             out_channels=cfg.c0,
             kernel_size=cfg.stem_kernel,
             in_channels=cfg.in_patch_channels,
+            dtype=torch.float32,
         )
         self.stem_act = _make_activation(cfg.activation, cfg.c0)
         if cfg.use_stem_refine_conv:
             self.stem_refine: nn.Module | None = VarlenConv2d(
-                cfg.c0, cfg.c0, kernel_size=3, stride=1
+                cfg.c0, cfg.c0, kernel_size=3, stride=1, dtype=torch.float32
             )
             self.stem_refine_act: nn.Module | None = _make_activation(cfg.activation, cfg.c0)
         else:
@@ -70,7 +71,7 @@ class LiteSTK(nn.Module):
         # Track B (x2) downsamples 90x160 -> 45x80 with stride=2; Track A (x4) stays at 45x80.
         entry_stride = 2 if cfg.track == "B" else 1
         self.track_entry = VarlenConv2d(
-            cfg.c0, cfg.c_t, kernel_size=3, stride=entry_stride
+            cfg.c0, cfg.c_t, kernel_size=3, stride=entry_stride, dtype=torch.float32
         )
         self.entry_act = _make_activation(cfg.activation, cfg.c_t)
 

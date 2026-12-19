@@ -9,7 +9,9 @@ import torch.nn as nn
 
 from varlen_convolution import VarlenConv2d, VarlenPixelShuffle, icnr_init_
 from varlen_transformer import VarlenSelfAttention1D
+from varlen_transformer.ops import varlen_gqa_attention
 from vision_deltanet import ScanMode, VisionDeltaBlock, VisionScanCache
+from vision_deltanet.ops import apply_vision_deltablock
 
 from LiveST.Modules.norm_mlp import VarlenRMSNorm
 
@@ -93,12 +95,56 @@ class VarlenDecoderMixer(nn.Module):
             return x
         x_norm = self.norm(x)
         if self.mixer_type == "attn":
-            y = self.mixer(x_norm, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
+            y = varlen_gqa_attention(
+                x=x_norm.to(torch.float16).contiguous(),
+                w_qkv=self.mixer.qkv_proj.weight.to(torch.float16),
+                w_out=self.mixer.out_proj.weight.to(torch.float16),
+                cu_seqlens_q=cu_seqlens.contiguous(),
+                max_seqlen_q=max_seqlen,
+                h_q=self.mixer.num_heads_q,
+                h_kv=self.mixer.num_heads_kv,
+                cos=None,
+                sin=None,
+                is_causal=False,
+                offsets=None,
+            )
         else:
-            y = self.mixer(
-                x_norm,
-                cu_seqlens=cu_seqlens,
-                grid_hw=grid_hw,
+            m = self.mixer
+            y, _ = apply_vision_deltablock(
+                x=x_norm.to(torch.float16).contiguous(),
+                cu_seqlens=cu_seqlens.to(torch.int32).contiguous(),
+                grid_hw=grid_hw.to(torch.int32).contiguous(),
+                W_proj=m.W_proj.weight.to(torch.float16),
+                conv_weight=m.conv_weight.to(torch.float16),
+                A_log=m.A_log.float(),
+                dt_bias=m.dt_bias.float(),
+                o_norm_weight=m.o_norm_weight.to(torch.float16),
+                W_out=m.W_out.weight.to(torch.float16),
+                num_q_heads=m.num_q_heads,
+                num_kv_heads=m.num_kv_heads,
+                norm1_weight=m.norm1_weight.to(torch.float16) if m.norm1_weight is not None else None,
+                norm2_weight=m.norm2_weight.to(torch.float16) if m.norm2_weight is not None else None,
+                mlp_W_gate_up=(
+                    m.mlp_W_gate_up.weight.to(torch.float16)
+                    if m.mlp_W_gate_up is not None
+                    else None
+                ),
+                mlp_W_down=(
+                    m.mlp_W_down.weight.to(torch.float16)
+                    if m.mlp_W_down is not None
+                    else None
+                ),
+                d_k=m.d_k,
+                d_v=m.d_v,
+                conv_size=m.conv_size,
+                chunk_size=m.chunk_size,
+                scale=m.scale,
+                eps=m.eps,
+                allow_neg_eigval=m.allow_neg_eigval,
+                beta_guard=m.beta_guard,
+                scan_mode=m.scan_mode,
+                bidirectional=m.bidirectional,
+                bidir_merge_scale=m.bidir_merge_scale,
                 scan_cache=scan_cache,
             )
         return x + y.to(x.dtype)
@@ -143,6 +189,7 @@ class VarlenSharedDecoder(nn.Module):
         self.track_a_upsample = track_a_upsample
         self.in_patch_channels = int(in_patch_channels)
         self.scan_cache = VisionScanCache()
+        self._infer_scan_cache = VisionScanCache()
 
         # Skip fusion projection (Track A fuses at c_t, Track B fuses at c0).
         self.skip_proj: nn.Module | None = None
@@ -158,7 +205,11 @@ class VarlenSharedDecoder(nn.Module):
         # Upsampling paths.
         if self.track == "A" and self.track_a_upsample == "r4":
             self.up_conv1 = VarlenConv2d(
-                self.c_t, 16 * self.in_patch_channels, kernel_size=3, stride=1
+                self.c_t,
+                16 * self.in_patch_channels,
+                kernel_size=3,
+                stride=1,
+                dtype=torch.float32,
             )
             self.ps1 = VarlenPixelShuffle(upscale_factor=4)
             self.mixer = None
@@ -167,13 +218,21 @@ class VarlenSharedDecoder(nn.Module):
             self.up_conv2 = None
             self.ps2 = None
         else:
-            self.up_conv1 = VarlenConv2d(self.c_t, 4 * self.c0, kernel_size=3, stride=1)
+            self.up_conv1 = VarlenConv2d(
+                self.c_t, 4 * self.c0, kernel_size=3, stride=1, dtype=torch.float32
+            )
             self.ps1 = VarlenPixelShuffle(upscale_factor=2)
             self.mixer = VarlenDecoderMixer(self.c0, mixer_type, layer_idx=0)
-            self.refine = VarlenConv2d(self.c0, self.c0, kernel_size=3, stride=1)
+            self.refine = VarlenConv2d(
+                self.c0, self.c0, kernel_size=3, stride=1, dtype=torch.float32
+            )
             self.refine_act = nn.PReLU(num_parameters=self.c0)
             self.up_conv2 = VarlenConv2d(
-                self.c0, 4 * self.in_patch_channels, kernel_size=5, stride=1
+                self.c0,
+                4 * self.in_patch_channels,
+                kernel_size=5,
+                stride=1,
+                dtype=torch.float32,
             )
             self.ps2 = VarlenPixelShuffle(upscale_factor=2)
 
@@ -241,12 +300,17 @@ class VarlenSharedDecoder(nn.Module):
 
         x = x.to(f_3b.dtype)
         if self.mixer is not None:
+            active_cache = (
+                self._infer_scan_cache
+                if torch.is_inference_mode_enabled()
+                else self.scan_cache
+            )
             x = self.mixer(
                 x,
                 cu_seqlens=cu_mid,
                 grid_hw=hw_mid,
                 max_seqlen=max_seqlen_mixer,
-                scan_cache=self.scan_cache,
+                scan_cache=active_cache,
             )
 
         assert self.refine is not None and self.refine_act is not None
@@ -276,14 +340,24 @@ class AuxLRHead(nn.Module):
 
         if self.track == "B":
             self.up_conv = VarlenConv2d(
-                self.c_t, 4 * self.in_patch_channels, kernel_size=3, stride=1
+                self.c_t,
+                4 * self.in_patch_channels,
+                kernel_size=3,
+                stride=1,
+                dtype=torch.float32,
             )
             self.ps = VarlenPixelShuffle(upscale_factor=2)
             self.conv = None
         else:
             self.up_conv = None
             self.ps = None
-            self.conv = VarlenConv2d(self.c_t, self.in_patch_channels, kernel_size=3, stride=1)
+            self.conv = VarlenConv2d(
+                self.c_t,
+                self.in_patch_channels,
+                kernel_size=3,
+                stride=1,
+                dtype=torch.float32,
+            )
 
         self.reset_parameters()
 

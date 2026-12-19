@@ -50,7 +50,7 @@ def _decode_image(raw: bytes) -> Image.Image:
 
 
 def _pil_to_chw_tensor(img: Image.Image) -> torch.Tensor:
-    arr = np.asarray(img, dtype=np.uint8)
+    arr = np.array(img, dtype=np.uint8, copy=True)
     return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
 
 
@@ -136,7 +136,7 @@ def _plot_codec_summary(results: Sequence[dict[str, Any]], out_path: Path) -> No
     for bar, val in zip(bars1, avg_kb):
         ax1.text(bar.get_x() + bar.get_width() / 2.0, val, f"{val:.1f}", ha="center", va="bottom", fontsize=8)
 
-    bars2 = ax2.bar(x, psnr_y, color="tab:teal", alpha=0.85)
+    bars2 = ax2.bar(x, psnr_y, color="tab:cyan", alpha=0.85)
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels, rotation=15, ha="right")
     ax2.set_ylabel("Y-PSNR (dB, capped at 100)")

@@ -10,6 +10,7 @@ import torch.nn as nn
 
 from varlen_convolution import VarlenConv2d
 from varlen_transformer import VarlenCrossAttention1D
+from varlen_transformer.ops import varlen_cross_gqa_attention
 
 from LiveST.Modules.norm_mlp import SwiGLUMLP, TimeEmbedding, VarlenRMSNorm
 
@@ -61,14 +62,23 @@ class _VarlenCrossBlock(nn.Module):
             cu_seqlens_q: [B+1] (int32)
             cu_seqlens_k: [B+1] (int32)
         """
-        q = q + self.cross_attn(
-            self.norm_q(q),
-            self.norm_kv(kv),
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
+        out = varlen_cross_gqa_attention(
+            x=self.norm_q(q).to(torch.float16).contiguous(),
+            context=self.norm_kv(kv).to(torch.float16).contiguous(),
+            w_q=self.cross_attn.q_proj.weight.to(torch.float16),
+            w_kv=self.cross_attn.kv_proj.weight.to(torch.float16),
+            w_out=self.cross_attn.out_proj.weight.to(torch.float16),
+            cu_seqlens_q=cu_seqlens_q.contiguous(),
+            cu_seqlens_k=cu_seqlens_k.contiguous(),
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
+            h_q=self.cross_attn.num_heads_q,
+            h_kv=self.cross_attn.num_heads_kv,
+            cos=None,
+            sin=None,
+            offsets=None,
         )
+        q = q + out.to(q.dtype)
         q = q + self.mlp(self.norm_mlp(q))
         return q
 
@@ -94,7 +104,9 @@ class VarlenTemporalInterpolator(nn.Module):
 
         self.q_fuse = nn.Linear(2 * self.dim, self.dim, bias=False)
         self.t_embed = TimeEmbedding(self.dim) if self.enable_t_embed else None
-        self.kv_down = VarlenConv2d(self.dim, self.dim, kernel_size=3, stride=2)
+        self.kv_down = VarlenConv2d(
+            self.dim, self.dim, kernel_size=3, stride=2, dtype=torch.float32
+        )
         self.blocks = nn.ModuleList(
             [
                 _VarlenCrossBlock(

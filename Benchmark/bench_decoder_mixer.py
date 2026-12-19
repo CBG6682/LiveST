@@ -97,22 +97,26 @@ def _measure_single_mixer(
     _clear_memory(device)
     mixer: Any = None
     x: Tensor | None = None
-    scan_cache: Any = None
+    fwd_scan_cache: Any = None
+    bwd_scan_cache: Any = None
 
     try:
         mixer = VarlenDecoderMixer(dim=dim, mixer_type=mixer_type, layer_idx=layer_idx).to(
-            device=device, dtype=dtype
+            device=device
         )
         cu_seqlens = torch.arange(0, batch_size + 1, device=device, dtype=torch.int32) * seq_len
         grid_hw = torch.tensor([[grid_h, grid_w]] * batch_size, device=device, dtype=torch.int32)
         x = torch.randn(total_tokens, dim, device=device, dtype=dtype)
-        scan_cache = VisionScanCache() if VisionScanCache is not None and mixer_type != "attn" else None
+        use_cache = VisionScanCache is not None and mixer_type != "attn"
+        fwd_scan_cache = VisionScanCache() if use_cache else None
+        bwd_scan_cache = VisionScanCache() if use_cache else None
+        amp_enabled = device.type == "cuda" and dtype == torch.float16
 
         # Forward latency & peak VRAM.
         mixer.eval()
-        with torch.inference_mode():
+        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=dtype, enabled=amp_enabled):
             for _ in range(max(0, warmup)):
-                _ = mixer(x, cu_seqlens=cu_seqlens, grid_hw=grid_hw, max_seqlen=seq_len, scan_cache=scan_cache)
+                _ = mixer(x, cu_seqlens=cu_seqlens, grid_hw=grid_hw, max_seqlen=seq_len, scan_cache=fwd_scan_cache)
             _sync(device)
 
             if device.type == "cuda" and torch.cuda.is_available():
@@ -122,7 +126,7 @@ def _measure_single_mixer(
             for _ in range(max(1, iters)):
                 _sync(device)
                 t0 = time.perf_counter()
-                _ = mixer(x, cu_seqlens=cu_seqlens, grid_hw=grid_hw, max_seqlen=seq_len, scan_cache=scan_cache)
+                _ = mixer(x, cu_seqlens=cu_seqlens, grid_hw=grid_hw, max_seqlen=seq_len, scan_cache=fwd_scan_cache)
                 _sync(device)
                 fwd_times.append((time.perf_counter() - t0) * 1000.0)
 
@@ -139,8 +143,9 @@ def _measure_single_mixer(
             mixer.zero_grad(set_to_none=True)
             if x_bwd.grad is not None:
                 x_bwd.grad = None
-            out = mixer(x_bwd, cu_seqlens=cu_seqlens, grid_hw=grid_hw, max_seqlen=seq_len, scan_cache=scan_cache)
-            loss = out.float().square().mean()
+            with torch.amp.autocast("cuda", dtype=dtype, enabled=amp_enabled):
+                out = mixer(x_bwd, cu_seqlens=cu_seqlens, grid_hw=grid_hw, max_seqlen=seq_len, scan_cache=bwd_scan_cache)
+                loss = out.float().square().mean()
             loss.backward()
         _sync(device)
 
@@ -154,8 +159,9 @@ def _measure_single_mixer(
                 x_bwd.grad = None
             _sync(device)
             t0 = time.perf_counter()
-            out = mixer(x_bwd, cu_seqlens=cu_seqlens, grid_hw=grid_hw, max_seqlen=seq_len, scan_cache=scan_cache)
-            loss = out.float().square().mean()
+            with torch.amp.autocast("cuda", dtype=dtype, enabled=amp_enabled):
+                out = mixer(x_bwd, cu_seqlens=cu_seqlens, grid_hw=grid_hw, max_seqlen=seq_len, scan_cache=bwd_scan_cache)
+                loss = out.float().square().mean()
             loss.backward()
             _sync(device)
             fwdbwd_times.append((time.perf_counter() - t0) * 1000.0)
@@ -204,7 +210,7 @@ def _measure_single_mixer(
         else:
             raise
     finally:
-        del mixer, x, scan_cache
+        del mixer, x, fwd_scan_cache, bwd_scan_cache
         _clear_memory(device)
 
     return base_entry

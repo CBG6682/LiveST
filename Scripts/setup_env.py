@@ -336,6 +336,44 @@ def _manifest_matches_repo(manifest: dict[str, Any], repo_root: Path) -> bool:
     return True
 
 
+def _write_manifest(wheel_dir: Path, manifest: dict[str, Any]) -> Path:
+    """Persist wheel manifest JSON inside `wheel_dir`."""
+    wheel_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = wheel_dir / "manifest.json"
+    with manifest_path.open("w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2)
+    return manifest_path
+
+
+def _load_valid_local_manifest(wheel_dir: Path, repo_root: Path) -> dict[str, Any] | None:
+    """Return local manifest if it exists, matches submodule SHAs, and all wheel SHA-256 digests verify."""
+    manifest_path = wheel_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        with manifest_path.open("r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(manifest, dict) or not _manifest_matches_repo(manifest, repo_root):
+        return None
+
+    wheels = manifest.get("wheels")
+    if not isinstance(wheels, dict) or not wheels:
+        return None
+
+    for whl_name, meta in wheels.items():
+        whl_path = wheel_dir / whl_name
+        if not whl_path.is_file():
+            return None
+        expected_sha = meta.get("sha256") if isinstance(meta, dict) else meta
+        if not expected_sha or compute_sha256(whl_path) != expected_sha:
+            return None
+
+    return manifest
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Verify LiveST environment and manage CUDA wheels.")
     parser.add_argument("--config", type=str, default="Configs/base_track_a.yaml")
@@ -385,18 +423,38 @@ def main() -> int:
         print("[setup_env] Aborting build because working directory exceeds disk budget.", file=sys.stderr)
         return 1
 
-    wheel_dir = Path(args.wheel_dir) if args.wheel_dir else Path(cfg.data.temp_dir) / "wheels" / env_key
+    if args.wheel_dir:
+        wheel_dir = Path(args.wheel_dir)
+    elif Path(cfg.data.working_dir).exists():
+        wheel_dir = Path(cfg.data.working_dir) / "wheels" / env_key
+    else:
+        wheel_dir = Path(cfg.data.temp_dir) / "wheels" / env_key
+
     hf = HFStorageManager(cfg.hf)
     used_cache = False
+    used_local_cache = False
+    active_manifest: dict[str, Any] | None = None
 
-    # 2. Try reusing matching wheels from HuggingFace Hub.
-    if hf.enabled and not args.force_rebuild:
+    # 2a. Try reusing valid wheels from local cache first.
+    if not args.force_rebuild:
+        local_manifest = _load_valid_local_manifest(wheel_dir, repo_root)
+        if local_manifest is not None:
+            print(f"[setup_env] Reusing local cached wheels from {wheel_dir} for {env_key}.")
+            _install_wheels_from_dir(wheel_dir, local_manifest)
+            used_cache = True
+            used_local_cache = True
+            active_manifest = local_manifest
+
+    # 2b. Try reusing matching wheels from HuggingFace Hub.
+    if not used_cache and hf.enabled and not args.force_rebuild:
         try:
             manifest = hf.download_wheels(env_key, wheel_dir)
             if manifest and _manifest_matches_repo(manifest, repo_root):
                 print(f"[setup_env] Reusing cached wheels from HF for {env_key}.")
+                _write_manifest(wheel_dir, manifest)
                 _install_wheels_from_dir(wheel_dir, manifest)
                 used_cache = True
+                active_manifest = manifest
             elif manifest:
                 print("[setup_env] Cached wheel SHAs do not match current submodules; rebuilding.")
         except Exception as exc:
@@ -414,17 +472,7 @@ def main() -> int:
             cutlass_dir=cutlass_dir,
             force_rebuild=args.force_rebuild,
         )
-
-    # 4. Verify compiled `_C` extensions.
-    imports = _verify_kernel_imports()
-    print(f"[setup_env] kernel_imports={json.dumps(imports)}")
-    failed = [pkg for pkg, ok in imports.items() if not ok]
-    if failed:
-        raise RuntimeError(f"Failed to import compiled kernel extensions (_C): {failed}")
-
-    # 5. Upload newly built wheels and manifest to HF Hub.
-    if not used_cache and hf.enabled and hf.has_token and not args.no_upload:
-        manifest = {
+        active_manifest = {
             "env_key": env_key,
             "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
             "torch": gpu_info["torch_version"],
@@ -433,8 +481,33 @@ def main() -> int:
             "kernel_shas": {pkg: _get_git_sha(repo_root / rel) for rel, pkg in KERNEL_SPECS},
             "wheels": built_wheels,
         }
-        hf.upload_wheels(env_key, wheel_dir, manifest)
-        print(f"[setup_env] Uploaded wheels and manifest to {cfg.hf.repo_id}/wheels/{env_key}/")
+        _write_manifest(wheel_dir, active_manifest)
+        print(f"[setup_env] Saved wheels and manifest locally at {wheel_dir}")
+
+    # 4. Verify compiled `_C` extensions.
+    imports = _verify_kernel_imports()
+    print(f"[setup_env] kernel_imports={json.dumps(imports)}")
+    failed = [pkg for pkg, ok in imports.items() if not ok]
+    if failed:
+        raise RuntimeError(f"Failed to import compiled kernel extensions (_C): {failed}")
+
+    # 5. Upload newly built (or un-synced local) wheels and manifest to HF Hub.
+    if hf.enabled and not args.no_upload:
+        if hf.has_token:
+            should_upload = not used_cache
+            if used_local_cache:
+                remote_manifest = hf.download_json(f"wheels/{env_key}/manifest.json")
+                should_upload = not (
+                    isinstance(remote_manifest, dict) and _manifest_matches_repo(remote_manifest, repo_root)
+                )
+            if should_upload and active_manifest is not None:
+                hf.ensure_repo()
+                hf.upload_wheels(env_key, wheel_dir, active_manifest)
+                print(f"[setup_env] Uploaded wheels and manifest to {cfg.hf.repo_id}/wheels/{env_key}/")
+        else:
+            print(
+                f"[setup_env] WARNING: HF_TOKEN not set; wheels saved locally at {wheel_dir} (skipped HF upload)."
+            )
 
     return 0
 

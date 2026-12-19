@@ -124,7 +124,13 @@ class VarlenPEG(nn.Module):
             raise ValueError(f"kernel_size must be 3 or 5, got {kernel_size}.")
         self.dim = int(dim)
         self.kernel_size = int(kernel_size)
-        self.conv = VarlenConv2d(self.dim, self.dim, kernel_size=self.kernel_size, stride=1)
+        self.conv = VarlenConv2d(
+            self.dim,
+            self.dim,
+            kernel_size=self.kernel_size,
+            stride=1,
+            dtype=torch.float32,
+        )
 
     def forward(
         self,
