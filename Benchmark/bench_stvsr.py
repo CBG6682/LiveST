@@ -244,11 +244,26 @@ def _export_latex(rows: Sequence[dict[str, Any]], out_path: Path, caption: str) 
     out_path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def _resolve_eval_split(data_dir: str | Path, split: str | None) -> str | None:
+    """Return explicit `split` if provided; else auto-detect `'val'`/`'test'` when root has no parquet shards."""
+    if split is not None:
+        return split
+    root = Path(data_dir)
+    if any(root.glob("*.parquet")):
+        return None
+    for cand in ("val", "test"):
+        cand_dir = root / cand
+        if cand_dir.is_dir() and any(cand_dir.glob("*.parquet")):
+            return cand
+    return None
+
+
 def run_full_benchmark(
     cfg: ExperimentConfig,
     out_dir: str | Path = "Assets",
     dataset: Sequence[dict[str, Any]] | Any | None = None,
     data_dir: str | Path | None = None,
+    split: str | None = None,
     ckpt_path: str | Path | None = None,
     hf_ckpt_rel: str | None = None,
     max_samples: int | None = None,
@@ -270,7 +285,8 @@ def run_full_benchmark(
     data_source = "provided"
     if dataset is None:
         if data_dir is not None and VideoEvalDataset is not None and Path(data_dir).exists():
-            dataset = VideoEvalDataset(data_dir, split=None)
+            resolved_split = _resolve_eval_split(data_dir, split)
+            dataset = VideoEvalDataset(data_dir, split=resolved_split)
             data_source = str(data_dir)
         else:
             dataset = _make_synthetic_dataset(
@@ -418,6 +434,7 @@ def _parse_args() -> argparse.Namespace:
         help="Optional HF Hub relative checkpoint folder to download if --ckpt is missing locally.",
     )
     parser.add_argument("--data-dir", type=str, default=None, help="Optional processed parquet dataset directory.")
+    parser.add_argument("--split", type=str, default=None, help="Optional dataset split subdir (e.g. val, test).")
     parser.add_argument("--out-dir", type=str, default="Assets", help="Directory for CSV/LaTeX/JSON/PNG outputs.")
     parser.add_argument("--max-samples", type=int, default=None, help="Optional cap on evaluation samples.")
     parser.add_argument("--warmup", type=int, default=None, help="Override warmup iterations.")
@@ -435,6 +452,7 @@ def main() -> None:
         cfg=cfg,
         out_dir=args.out_dir,
         data_dir=args.data_dir,
+        split=args.split,
         ckpt_path=args.ckpt,
         hf_ckpt_rel=args.hf_ckpt_rel,
         max_samples=args.max_samples,

@@ -170,6 +170,11 @@ class STVSRTrainer:
         running_logs: dict[str, float] = {}
         window_logs: dict[str, float] = {}
         window_steps = 0
+        steps_this_run = 0
+        skipped_steps = 0
+        last_grad_norm = 0.0
+        window_grad_norm = 0.0
+        window_grad_steps = 0
 
         if self.use_cuda:
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -206,18 +211,27 @@ class STVSRTrainer:
 
                 if tcfg.grad_clip > 0.0:
                     self.scaler.unscale_(self.optimizer)
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=float(tcfg.grad_clip))
+                    norm_t = torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(), max_norm=float(tcfg.grad_clip)
+                    )
+                    if torch.isfinite(norm_t):
+                        last_grad_norm = float(norm_t.item())
+                        window_grad_norm += last_grad_norm
+                        window_grad_steps += 1
 
                 scale_before = self.scaler.get_scale() if self.use_cuda else 1.0
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
                 self.optimizer.zero_grad(set_to_none=True)
                 step_skipped = self.use_cuda and (self.scaler.get_scale() < scale_before)
-                if not step_skipped:
+                if step_skipped:
+                    skipped_steps += 1
+                else:
                     self.scheduler.step()
                     self.ema.update(self.model)
 
                 self.step += 1
+                steps_this_run += 1
                 lr_now = float(self.optimizer.param_groups[0]["lr"])
                 for k, v in running_logs.items():
                     window_logs[k] = window_logs.get(k, 0.0) + v
@@ -227,13 +241,33 @@ class STVSRTrainer:
                 if self.step % max(1, tcfg.log_every_steps) == 0 or self.step == 1 or self.step == target_steps:
                     denom = float(max(1, window_steps))
                     avg_logs = {k: v / denom for k, v in window_logs.items()}
-                    step_log = {"step": float(self.step), "lr": lr_now, **avg_logs}
+                    avg_grad_norm = (
+                        window_grad_norm / float(window_grad_steps)
+                        if window_grad_steps > 0
+                        else last_grad_norm
+                    )
+                    grad_scale = float(self.scaler.get_scale()) if self.use_cuda else 1.0
+                    step_log = {
+                        "step": float(self.step),
+                        "lr": lr_now,
+                        "grad_norm": avg_grad_norm,
+                        "grad_scale": grad_scale,
+                        "skipped_steps": float(skipped_steps),
+                        **avg_logs,
+                    }
                     self.history.append(step_log)
                     window_logs = {}
                     window_steps = 0
+                    window_grad_norm = 0.0
+                    window_grad_steps = 0
                     print(
                         f"[Stage {self.stage} | Step {self.step:06d}/{target_steps:06d}] "
-                        f"loss={step_log.get('loss_total', 0.0):.5f} lr={lr_now:.2e}"
+                        f"loss={step_log.get('loss_total', 0.0):.5f} "
+                        f"t={step_log.get('loss_t', 0.0):.4f} "
+                        f"mid={step_log.get('loss_mid', 0.0):.4f} "
+                        f"aux={step_log.get('loss_aux_lr', 0.0):.4f} "
+                        f"gnorm={avg_grad_norm:.3f} scale={grad_scale:.0f} "
+                        f"skip={skipped_steps} lr={lr_now:.2e}"
                     )
 
                 if (
@@ -256,7 +290,8 @@ class STVSRTrainer:
 
                     print(
                         f"[Stage {self.stage} | Val @ {self.step:06d}] "
-                        f"PSNR={val_psnr:.3f} dB SSIM={eval_res['ssim_center']:.4f}"
+                        f"PSNR={val_psnr:.3f} dB SSIM={eval_res['ssim_center']:.4f} "
+                        f"PSNR_end={eval_res['psnr_endpoints']:.3f} dB"
                     )
                     if val_psnr > self.best_metric:
                         self.best_metric = val_psnr
@@ -345,6 +380,8 @@ class STVSRTrainer:
             "completed": completed,
             "stopped_by_budget": stopped_by_budget,
             "peak_vram_mb": peak_vram_mb,
+            "sec_per_step": float((time.monotonic() - start_time) / max(1, steps_this_run)),
+            "skipped_steps": int(skipped_steps),
             "history": self.history,
         }
         if completed:
