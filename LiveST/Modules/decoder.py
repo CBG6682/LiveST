@@ -268,7 +268,7 @@ class VarlenSharedDecoder(nn.Module):
             icnr_init_(
                 self.up_conv1,
                 upscale_factor=4,
-                initializer=_make_fan_in_kaiming_init(0.1),
+                initializer=_make_fan_in_kaiming_init(0.01),
             )
         else:
             icnr_init_(
@@ -280,7 +280,7 @@ class VarlenSharedDecoder(nn.Module):
                 icnr_init_(
                     self.up_conv2,
                     upscale_factor=2,
-                    initializer=_make_fan_in_kaiming_init(0.1),
+                    initializer=_make_fan_in_kaiming_init(0.01),
                 )
         for m in self.mixers:
             if m.mixer is not None and hasattr(m.mixer, "reset_parameters"):
@@ -355,8 +355,8 @@ class VarlenSharedDecoder(nn.Module):
 
         assert self.refine is not None and self.refine_act is not None
         assert self.up_conv2 is not None and self.ps2 is not None
-        x, cu_mid, hw_mid = self.refine(x, cu_mid, hw_mid)
-        x = self.refine_act(x.to(f_3b.dtype))
+        x_ref, cu_mid, hw_mid = self.refine(x, cu_mid, hw_mid)
+        x = x + self.refine_act(x_ref.to(f_3b.dtype))
         x, cu_mid, hw_mid = self.up_conv2(x, cu_mid, hw_mid)
         pred_res, cu_hr, hw_hr = self.ps2(x, cu_mid, hw_mid, target_hw=target_hr_hw)
         return pred_res.to(f_3b.dtype), cu_hr, hw_hr
@@ -407,10 +407,10 @@ class AuxLRHead(nn.Module):
             icnr_init_(
                 self.up_conv,
                 upscale_factor=2,
-                initializer=_make_fan_in_kaiming_init(0.1),
+                initializer=_make_fan_in_kaiming_init(0.01),
             )
         elif self.conv is not None:
-            init_fn = _make_fan_in_kaiming_init(0.1)
+            init_fn = _make_fan_in_kaiming_init(0.01)
             with torch.no_grad():
                 init_fn(self.conv.weight)
 

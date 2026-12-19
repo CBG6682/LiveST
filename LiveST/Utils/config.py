@@ -63,7 +63,7 @@ class DataConfig:
     stage1_max_shards: int | None = None
     stage2_max_train_shards: int = 10
     stage2_max_val_shards: int = 1
-    stage2_strides: tuple[int, ...] = (2, 4, 8)
+    stage2_strides: tuple[int, ...] = (1, 2)
     stage2_target_hw: tuple[int, int] = (720, 1280)
     val_ratio_vimeo: float = 0.01
     hr_codec: Literal["webp_lossless", "png", "jpeg95", "jpeg98"] = "jpeg95"
@@ -73,7 +73,7 @@ class DataConfig:
     crop_sizes_stage2: list[tuple[int, int]] = field(
         default_factory=lambda: [(256, 256), (320, 320), (384, 384)]
     )
-    num_workers: int = 2
+    num_workers: int = 4
     pin_memory: bool = True
 
 
@@ -89,7 +89,7 @@ class TrainConfig:
     )
     stage1_steps: int = 40000
     stage2_steps: int = 20000
-    token_budget_stage1: int = 16384
+    token_budget_stage1: int = 8192
     token_budget_stage2: int = 16384
     grad_accum_steps: int = 1
     grad_clip: float = 1.0

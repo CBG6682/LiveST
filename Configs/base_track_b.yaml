@@ -47,13 +47,13 @@ data:
   stage1_max_shards: null
   stage2_max_train_shards: 8
   stage2_max_val_shards: 1
-  stage2_strides: [2, 4, 8]
+  stage2_strides: [1, 2]
   stage2_target_hw: [720, 1280]
   val_ratio_vimeo: 0.01
   hr_codec: jpeg95
   crop_sizes_stage1: [[128, 128], [192, 192], [256, 256]]
   crop_sizes_stage2: [[256, 256], [320, 320], [384, 384]]
-  num_workers: 2
+  num_workers: 4
   pin_memory: true
 
 train:
@@ -63,7 +63,7 @@ train:
   stages_to_run: [preprocess, pretrain, finetune, eval, benchmark]
   stage1_steps: 40000
   stage2_steps: 20000
-  token_budget_stage1: 16384
+  token_budget_stage1: 8192
   token_budget_stage2: 16384
   grad_accum_steps: 1
   grad_clip: 1.0
