@@ -317,6 +317,8 @@ def preprocess_vimeo1080p(
     strides: tuple[int, ...] = (2, 4, 8),
     target_hw: tuple[int, int] = (720, 1280),
     max_val_shards: int = 1,
+    max_triplets_per_video: int = 8,
+    soft_budget_ratio: float = 0.92,
     repo_id: str = "danjacobellis/vimeo1080p",
     token: str | None = None,
 ) -> dict[str, Any]:
@@ -335,9 +337,13 @@ def preprocess_vimeo1080p(
         f for f in all_files if f.startswith("data/validation-") and f.endswith(".parquet")
     )[:max_val_shards]
 
-    def _process_split(shards: list[str], split_name: str, video_limit: int | None = None) -> tuple[int, int]:
+    def _process_split(
+        shards: list[str], split_name: str, video_limit: int | None = None
+    ) -> tuple[int, int, bool]:
         total_samples = 0
         total_videos = 0
+        stopped_early = False
+        soft_budget_gb = budget_gb * soft_budget_ratio
         for shard_idx, remote_file in enumerate(shards):
             local_raw = Path(
                 hf_hub_download(
@@ -367,6 +373,7 @@ def preprocess_vimeo1080p(
                             strides=strides,
                             target_hw=target_hw,
                             codec=codec,
+                            max_triplets_per_video=max_triplets_per_video,
                         )
                         if extracted:
                             records.extend(extracted)
@@ -379,13 +386,22 @@ def preprocess_vimeo1080p(
                 )
             finally:
                 local_raw.unlink(missing_ok=True)
-                _enforce_budget(out_path, budget_gb, f"vimeo1080p/{split_name}")
+                used_gb = _enforce_budget(out_path, budget_gb, f"vimeo1080p/{split_name}")
+            if used_gb >= soft_budget_gb:
+                print(
+                    f"[warn] Soft budget reached for vimeo1080p/{split_name}: "
+                    f"used {used_gb:.2f} GiB >= {soft_budget_gb:.2f} GiB "
+                    f"({soft_budget_ratio:.0%} of {budget_gb:.2f} GiB); stopping early."
+                )
+                stopped_early = True
+                break
             if video_limit is not None and total_videos >= video_limit:
                 break
-        return total_samples, total_videos
+        return total_samples, total_videos, stopped_early
 
-    train_samples, train_videos = _process_split(train_shards, "train", video_limit=None)
-    val_samples, val_videos_done = _process_split(val_shards, "val", video_limit=val_videos)
+    train_samples, train_videos, train_stopped = _process_split(train_shards, "train", video_limit=None)
+    val_samples, val_videos_done, val_stopped = _process_split(val_shards, "val", video_limit=val_videos)
+    stopped_early_budget = train_stopped or val_stopped
     shutil.rmtree(tmp_path, ignore_errors=True)
 
     return _write_manifest(
@@ -396,6 +412,8 @@ def preprocess_vimeo1080p(
             "strides": list(strides),
             "target_hw": list(target_hw),
             "split_policy": "strict_by_video",
+            "max_triplets_per_video": max_triplets_per_video,
+            "stopped_early_budget": stopped_early_budget,
             "train_samples": train_samples,
             "train_videos": train_videos,
             "val_samples": val_samples,
@@ -408,6 +426,7 @@ def preprocess_vid4(
     out_dir: str,
     temp_dir: str,
     scale: int = 4,
+    window_skip: int = 2,
     repo_id: str = "Iceclear/REDS4",
     filename: str = "Vid4.zip",
     token: str | None = None,
@@ -445,12 +464,13 @@ def preprocess_vid4(
                     continue
                 clip_dirs.append(candidate)
 
+        skip = max(1, window_skip)
         for clip_dir in clip_dirs:
             frame_files = sorted(
                 p for p in clip_dir.iterdir() if p.is_file() and p.suffix.lower() in _IMAGE_EXTS
             )
             clip_name = clip_dir.name
-            for idx in range(1, len(frame_files) - 1):
+            for idx in range(skip, len(frame_files) - skip, 2):
                 with Image.open(frame_files[idx - 1]) as i1, Image.open(frame_files[idx]) as i2, Image.open(
                     frame_files[idx + 1]
                 ) as i3:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -94,6 +95,7 @@ class STVSRTrainer:
         self,
         sampler: Any | None = None,
         prev_stage_rel_dir: str | None = None,
+        prev_stage_local_dir: str | Path | None = None,
     ) -> bool:
         """Resume from current stage checkpoint or warm-start from previous stage best."""
         if not self.cfg.train.resume:
@@ -119,7 +121,7 @@ class STVSRTrainer:
             return True
 
         # Stage 2 warm-start from Stage 1 best weights if available.
-        if prev_stage_rel_dir:
+        if prev_stage_rel_dir or prev_stage_local_dir:
             prev_state = self.ckpt.load(
                 model=self.model,
                 ema=self.ema,
@@ -128,6 +130,7 @@ class STVSRTrainer:
                 restore_optimizer=False,
                 restore_rng=False,
                 prev_stage_rel_dir=prev_stage_rel_dir,
+                prev_stage_local_dir=prev_stage_local_dir,
             )
             if prev_state["loaded"]:
                 return True
@@ -141,6 +144,7 @@ class STVSRTrainer:
         max_val_samples: int | None = None,
         prev_stage_rel_dir: str | None = None,
         sampler: Any | None = None,
+        prev_stage_local_dir: str | Path | None = None,
     ) -> dict[str, Any]:
         """Run training loop up to `total_steps` or `budget_hours` with periodic HF sync."""
         target_steps = self.total_steps if max_steps is None else min(self.total_steps, int(max_steps))
@@ -149,7 +153,11 @@ class STVSRTrainer:
         sync_interval_s = max(0.0, float(tcfg.hf_sync_every_minutes) * 60.0)
         budget_s = float(tcfg.budget_hours) * 3600.0 if tcfg.budget_hours > 0 else float("inf")
 
-        self._maybe_resume(sampler=sampler, prev_stage_rel_dir=prev_stage_rel_dir)
+        self._maybe_resume(
+            sampler=sampler,
+            prev_stage_rel_dir=prev_stage_rel_dir,
+            prev_stage_local_dir=prev_stage_local_dir,
+        )
         self.model.train()
 
         start_time = time.monotonic()
@@ -160,6 +168,11 @@ class STVSRTrainer:
         self.optimizer.zero_grad(set_to_none=True)
         micro_step = 0
         running_logs: dict[str, float] = {}
+        window_logs: dict[str, float] = {}
+        window_steps = 0
+
+        if self.use_cuda:
+            torch.cuda.reset_peak_memory_stats(self.device)
 
         while self.step < target_steps:
             if sampler is not None and hasattr(sampler, "set_epoch"):
@@ -206,11 +219,18 @@ class STVSRTrainer:
 
                 self.step += 1
                 lr_now = float(self.optimizer.param_groups[0]["lr"])
-                step_log = {"step": float(self.step), "lr": lr_now, **running_logs}
+                for k, v in running_logs.items():
+                    window_logs[k] = window_logs.get(k, 0.0) + v
+                window_steps += 1
                 running_logs = {}
 
                 if self.step % max(1, tcfg.log_every_steps) == 0 or self.step == 1 or self.step == target_steps:
+                    denom = float(max(1, window_steps))
+                    avg_logs = {k: v / denom for k, v in window_logs.items()}
+                    step_log = {"step": float(self.step), "lr": lr_now, **avg_logs}
                     self.history.append(step_log)
+                    window_logs = {}
+                    window_steps = 0
                     print(
                         f"[Stage {self.stage} | Step {self.step:06d}/{target_steps:06d}] "
                         f"loss={step_log.get('loss_total', 0.0):.5f} lr={lr_now:.2e}"
@@ -229,7 +249,6 @@ class STVSRTrainer:
                         compute_tof=False,
                     )
                     val_psnr = float(eval_res["psnr_center"])
-                    step_log["val_psnr"] = val_psnr
                     if self.history and self.history[-1]["step"] == float(self.step):
                         self.history[-1]["val_psnr"] = val_psnr
                     else:
@@ -293,6 +312,8 @@ class STVSRTrainer:
             if stopped_by_budget:
                 break
             self.epoch += 1
+            if sampler is not None and hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(self.epoch, reset_cursor=True)
 
         # Always save final `last/` checkpoint and sync to HF if enabled.
         self.ckpt.save(
@@ -310,6 +331,11 @@ class STVSRTrainer:
             resume_flag=not first_fresh_save,
         )
 
+        peak_vram_mb = (
+            float(torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0))
+            if self.use_cuda
+            else 0.0
+        )
         completed = self.step >= self.total_steps and not stopped_by_budget
         summary = {
             "stage": self.stage,
@@ -318,6 +344,7 @@ class STVSRTrainer:
             "best_metric": self.best_metric if math.isfinite(self.best_metric) else None,
             "completed": completed,
             "stopped_by_budget": stopped_by_budget,
+            "peak_vram_mb": peak_vram_mb,
             "history": self.history,
         }
         if completed:

@@ -132,8 +132,12 @@ class STVSREvaluator:
 
             if do_tof:
                 clip_name = str(sample.get("clip_name", "default"))
-                clip_preds.setdefault(clip_name, []).extend([pred_t, pred_mid, pred_t1])
-                clip_gts.setdefault(clip_name, []).extend([gt_t, gt_mid, gt_t1])
+                if clip_name not in clip_preds:
+                    clip_preds[clip_name] = [pred_t, pred_mid, pred_t1]
+                    clip_gts[clip_name] = [gt_t, gt_mid, gt_t1]
+                else:
+                    clip_preds[clip_name].extend([pred_mid, pred_t1])
+                    clip_gts[clip_name].extend([gt_mid, gt_t1])
 
             if collect_vis:
                 h_hr, w_hr = int(gt_mid.shape[1]), int(gt_mid.shape[2])

@@ -28,13 +28,13 @@ from LiveST.Utils.config import ExperimentConfig, load_config
 from LiveST.Utils.visualize import plot_benchmark_pareto
 
 try:
-    from LiveST.Data.dataset import ParquetTripletDataset
+    from LiveST.Data.dataset import VideoEvalDataset
     from LiveST.Engine.evaluator import STVSREvaluator
     from LiveST.Models.litest_k import build_litest_k
 
     _MODEL_IMPORT_ERROR: Exception | None = None
 except Exception as exc:  # pragma: no cover - depends on compiled CUDA wheels
-    ParquetTripletDataset = None  # type: ignore[assignment]
+    VideoEvalDataset = None  # type: ignore[assignment]
     STVSREvaluator = None  # type: ignore[assignment]
     build_litest_k = None  # type: ignore[assignment]
     _MODEL_IMPORT_ERROR = exc
@@ -189,8 +189,9 @@ def _measure_litest_k(
         "is_ours": True,
         "is_published": False,
     }
-    if "lpips_center" in metrics:
-        row["lpips_center"] = float(metrics["lpips_center"])
+    lpips_val = metrics.get("lpips", metrics.get("lpips_center"))
+    if lpips_val is not None:
+        row["lpips"] = float(lpips_val)
     if "tof" in metrics:
         row["tof"] = float(metrics["tof"])
     return row
@@ -249,6 +250,7 @@ def run_full_benchmark(
     dataset: Sequence[dict[str, Any]] | Any | None = None,
     data_dir: str | Path | None = None,
     ckpt_path: str | Path | None = None,
+    hf_ckpt_rel: str | None = None,
     max_samples: int | None = None,
     warmup: int | None = None,
     iters: int | None = None,
@@ -267,8 +269,8 @@ def run_full_benchmark(
 
     data_source = "provided"
     if dataset is None:
-        if data_dir is not None and ParquetTripletDataset is not None and Path(data_dir).exists():
-            dataset = ParquetTripletDataset(data_dir, split="val", random_crop=False)
+        if data_dir is not None and VideoEvalDataset is not None and Path(data_dir).exists():
+            dataset = VideoEvalDataset(data_dir, split=None)
             data_source = str(data_dir)
         else:
             dataset = _make_synthetic_dataset(
@@ -279,6 +281,17 @@ def run_full_benchmark(
             )
             data_source = f"synthetic_{synthetic_samples}x{synthetic_hw[0]}x{synthetic_hw[1]}"
 
+    resolved_ckpt: str | Path | None = ckpt_path
+    if hf_ckpt_rel and cfg.hf.enabled:
+        target = Path(ckpt_path) if ckpt_path is not None else Path(out_dir) / "_hf_ckpt"
+        if not target.exists():
+            dest_dir = target if target.suffix == "" else target.parent
+            from LiveST.Utils.hf_sync import HFStorageManager
+
+            hf = HFStorageManager(cfg.hf)
+            hf.download_folder(hf_ckpt_rel, dest_dir)
+            resolved_ckpt = target if target.exists() else dest_dir
+
     rows: list[dict[str, Any]] = []
 
     # 1. LiteST-K model.
@@ -287,7 +300,7 @@ def run_full_benchmark(
         _measure_litest_k(
             cfg=cfg,
             dataset=dataset,
-            ckpt_path=ckpt_path,
+            ckpt_path=resolved_ckpt,
             device=dev,
             max_samples=max_samples,
             warmup=eff_warmup,
@@ -398,6 +411,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=str, default="Configs/base_track_a.yaml", help="Base YAML config.")
     parser.add_argument("--overlay", type=str, action="append", default=None, help="Overlay YAML config(s).")
     parser.add_argument("--ckpt", type=str, default=None, help="Optional checkpoint dir or .safetensors/.pt file.")
+    parser.add_argument(
+        "--hf-ckpt-rel",
+        type=str,
+        default=None,
+        help="Optional HF Hub relative checkpoint folder to download if --ckpt is missing locally.",
+    )
     parser.add_argument("--data-dir", type=str, default=None, help="Optional processed parquet dataset directory.")
     parser.add_argument("--out-dir", type=str, default="Assets", help="Directory for CSV/LaTeX/JSON/PNG outputs.")
     parser.add_argument("--max-samples", type=int, default=None, help="Optional cap on evaluation samples.")
@@ -417,6 +436,7 @@ def main() -> None:
         out_dir=args.out_dir,
         data_dir=args.data_dir,
         ckpt_path=args.ckpt,
+        hf_ckpt_rel=args.hf_ckpt_rel,
         max_samples=args.max_samples,
         warmup=args.warmup,
         iters=args.iters,

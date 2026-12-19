@@ -19,17 +19,25 @@ from LiveST.Utils.hf_sync import HFStorageManager
 class ModelEMA:
     """Exponential moving average tracker for model weights."""
 
-    def __init__(self, model: nn.Module, decay: float = 0.999) -> None:
+    def __init__(self, model: nn.Module, decay: float = 0.999, warmup: bool = True) -> None:
         self.decay = float(decay)
+        self.warmup = bool(warmup)
+        self.num_updates: int = 0
         self.module = copy.deepcopy(model)
         self.module.eval()
         for param in self.module.parameters():
             param.requires_grad_(False)
 
+    def effective_decay(self) -> float:
+        """Return warmed-up EMA decay `min(decay, (1 + num_updates) / (10 + num_updates))` when enabled."""
+        if not self.warmup:
+            return self.decay
+        return min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         """Update EMA parameters and buffers from `model`."""
-        d = self.decay
+        d = self.effective_decay()
         ema_state = self.module.state_dict()
         model_state = model.state_dict()
         for key, ema_val in ema_state.items():
@@ -38,6 +46,7 @@ class ModelEMA:
                 ema_val.mul_(d).add_(src_val.to(device=ema_val.device, dtype=ema_val.dtype), alpha=1.0 - d)
             else:
                 ema_val.copy_(src_val.to(device=ema_val.device, dtype=ema_val.dtype))
+        self.num_updates += 1
 
     def state_dict(self) -> dict[str, torch.Tensor]:
         return {k: v.detach().cpu() for k, v in self.module.state_dict().items()}
@@ -133,6 +142,8 @@ class CheckpointManager:
             trainer_state["scaler"] = scaler.state_dict()
         if sampler_state is not None:
             trainer_state["sampler"] = sampler_state
+        if ema is not None:
+            trainer_state["ema_num_updates"] = int(ema.num_updates)
         if extra:
             trainer_state["extra"] = extra
 
@@ -169,6 +180,7 @@ class CheckpointManager:
         restore_optimizer: bool = True,
         restore_rng: bool = True,
         prev_stage_rel_dir: str | None = None,
+        prev_stage_local_dir: str | Path | None = None,
     ) -> dict[str, Any]:
         """Load checkpoint from local disk or HuggingFace Hub following `resume` semantics.
 
@@ -186,19 +198,45 @@ class CheckpointManager:
             return result
 
         ckpt_dir = self.local_dir / slot
+        is_prev_stage = False
         if not (ckpt_dir / "model.safetensors").is_file():
+            downloaded = False
             if self.hf is not None and self.hf.enabled and self.stage_rel_dir:
                 downloaded = self.hf.download_checkpoint(
                     stage_rel_dir=self.stage_rel_dir,
                     local_dir=ckpt_dir,
                     resume=True,
                     prefer=slot,
-                    prev_stage_rel_dir=prev_stage_rel_dir,
+                    prev_stage_rel_dir=None,
                 )
-                if not downloaded:
+
+            if not downloaded:
+                prev_local_candidate = (
+                    Path(prev_stage_local_dir) / slot if prev_stage_local_dir is not None else None
+                )
+                if prev_local_candidate is not None and (prev_local_candidate / "model.safetensors").is_file():
+                    ckpt_dir = prev_local_candidate
+                    is_prev_stage = True
+                elif (
+                    prev_stage_rel_dir
+                    and self.hf is not None
+                    and self.hf.enabled
+                ):
+                    init_dir = self.local_dir / "_prev_stage_init"
+                    prev_downloaded = self.hf.download_checkpoint(
+                        stage_rel_dir=prev_stage_rel_dir,
+                        local_dir=init_dir,
+                        resume=True,
+                        prefer=slot,
+                        prev_stage_rel_dir=None,
+                    )
+                    if prev_downloaded and (init_dir / "model.safetensors").is_file():
+                        ckpt_dir = init_dir
+                        is_prev_stage = True
+                    else:
+                        return result
+                else:
                     return result
-            else:
-                return result
 
         model_path = ckpt_dir / "model.safetensors"
         if not model_path.is_file():
@@ -212,6 +250,8 @@ class CheckpointManager:
             ema_sd = load_file(str(ema_path), device="cpu")
             ema.load_state_dict(ema_sd)
 
+        effective_restore_optimizer = restore_optimizer and not is_prev_stage
+
         state_path = ckpt_dir / "trainer_state.pt"
         if state_path.is_file():
             state = torch.load(state_path, map_location="cpu", weights_only=False)
@@ -220,16 +260,22 @@ class CheckpointManager:
             result["best_metric"] = float(state.get("best_metric", -float("inf")))
             result["sampler"] = state.get("sampler")
 
-            if restore_optimizer:
+            if effective_restore_optimizer:
                 if optimizer is not None and "optimizer" in state:
                     optimizer.load_state_dict(state["optimizer"])
                 if scheduler is not None and "scheduler" in state:
                     scheduler.load_state_dict(state["scheduler"])
                 if scaler is not None and "scaler" in state:
                     scaler.load_state_dict(state["scaler"])
+                if ema is not None:
+                    ema.num_updates = int(state.get("ema_num_updates", 0))
+            elif ema is not None and is_prev_stage:
+                ema.num_updates = 0
 
             if restore_rng:
                 restore_rng_state(state.get("rng_state"))
+        elif ema is not None and is_prev_stage:
+            ema.num_updates = 0
 
         result["loaded"] = True
         result["source"] = str(ckpt_dir)

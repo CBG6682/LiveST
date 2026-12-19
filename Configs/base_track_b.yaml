@@ -45,7 +45,7 @@ data:
   data_budget_stage1_gb: 6.0
   data_budget_stage2_gb: 5.0
   stage1_max_shards: null
-  stage2_max_train_shards: 10
+  stage2_max_train_shards: 8
   stage2_max_val_shards: 1
   stage2_strides: [2, 4, 8]
   stage2_target_hw: [720, 1280]

@@ -124,6 +124,11 @@ class ParquetTripletDataset(Dataset[dict[str, Any]]):
         self._cache: dict[int, Any] = {}
         self._cache_order: list[int] = []
 
+    @property
+    def shard_offsets(self) -> list[int]:
+        """Return a copy of cumulative row offsets `[0, n0, n0+n1, ...]` across parquet shards."""
+        return list(self._shard_offsets)
+
     def __len__(self) -> int:
         return self._shard_offsets[-1]
 
@@ -266,6 +271,8 @@ class TokenBudgetBatchSampler(Sampler[list[tuple[int, tuple[int, int]]]]):
         seed: int = 42,
         shuffle: bool = True,
         drop_last: bool = False,
+        shard_offsets: Sequence[int] | None = None,
+        shard_window: int = 1,
     ) -> None:
         if num_samples < 0:
             raise ValueError(f"num_samples must be non-negative, got {num_samples}.")
@@ -273,6 +280,8 @@ class TokenBudgetBatchSampler(Sampler[list[tuple[int, tuple[int, int]]]]):
             raise ValueError("crop_sizes must be non-empty.")
         if token_budget <= 0:
             raise ValueError(f"token_budget must be positive, got {token_budget}.")
+        if shard_window < 1:
+            raise ValueError(f"shard_window must be >= 1, got {shard_window}.")
 
         self.num_samples = int(num_samples)
         self.crop_sizes = [(int(h), int(w)) for h, w in crop_sizes]
@@ -282,6 +291,16 @@ class TokenBudgetBatchSampler(Sampler[list[tuple[int, tuple[int, int]]]]):
         self.seed = int(seed)
         self.shuffle = bool(shuffle)
         self.drop_last = bool(drop_last)
+        self.shard_window = int(shard_window)
+        if shard_offsets is not None:
+            offs = [int(x) for x in shard_offsets]
+            if self.num_samples > 0 and (len(offs) < 2 or offs[-1] != self.num_samples):
+                raise ValueError(
+                    f"shard_offsets must end with num_samples ({self.num_samples}), got {offs}."
+                )
+            self.shard_offsets: list[int] | None = offs
+        else:
+            self.shard_offsets = None
         self.epoch = 0
         self.cursor = 0
 
@@ -297,9 +316,12 @@ class TokenBudgetBatchSampler(Sampler[list[tuple[int, tuple[int, int]]]]):
             h_tr, w_tr = (h_lr_p + 1) // 2, (w_lr_p + 1) // 2
         return 2 * max(1, h_tr) * max(1, w_tr)
 
-    def set_epoch(self, epoch: int) -> None:
-        self.epoch = int(epoch)
-        self.cursor = 0
+    def set_epoch(self, epoch: int, reset_cursor: bool | None = None) -> None:
+        next_epoch = int(epoch)
+        should_reset = reset_cursor is True or (reset_cursor is None and next_epoch != self.epoch)
+        self.epoch = next_epoch
+        if should_reset:
+            self.cursor = 0
 
     def state_dict(self) -> dict[str, int]:
         return {"epoch": self.epoch, "cursor": self.cursor}
@@ -310,26 +332,43 @@ class TokenBudgetBatchSampler(Sampler[list[tuple[int, tuple[int, int]]]]):
 
     def _build_batches(self) -> list[list[tuple[int, tuple[int, int]]]]:
         rng = random.Random(self.seed + self.epoch)
-        indices = list(range(self.num_samples))
-        if self.shuffle:
-            rng.shuffle(indices)
+        if self.shard_offsets is not None and len(self.shard_offsets) >= 2:
+            shard_groups = [
+                list(range(self.shard_offsets[i], self.shard_offsets[i + 1]))
+                for i in range(len(self.shard_offsets) - 1)
+                if self.shard_offsets[i + 1] > self.shard_offsets[i]
+            ]
+            if self.shuffle:
+                rng.shuffle(shard_groups)
+            index_windows: list[list[int]] = []
+            for start in range(0, len(shard_groups), self.shard_window):
+                window_indices: list[int] = []
+                for grp in shard_groups[start : start + self.shard_window]:
+                    window_indices.extend(grp)
+                if self.shuffle:
+                    rng.shuffle(window_indices)
+                index_windows.append(window_indices)
+        else:
+            indices = list(range(self.num_samples))
+            if self.shuffle:
+                rng.shuffle(indices)
+            index_windows = [indices]
 
         batches: list[list[tuple[int, tuple[int, int]]]] = []
-        current_batch: list[tuple[int, tuple[int, int]]] = []
-        current_tokens = 0
-
-        for idx in indices:
-            crop_hw = self.crop_sizes[rng.randrange(len(self.crop_sizes))]
-            cost = self._tokens_for_crop(crop_hw)
-            if current_batch and current_tokens + cost > self.token_budget:
+        for window_indices in index_windows:
+            current_batch: list[tuple[int, tuple[int, int]]] = []
+            current_tokens = 0
+            for idx in window_indices:
+                crop_hw = self.crop_sizes[rng.randrange(len(self.crop_sizes))]
+                cost = self._tokens_for_crop(crop_hw)
+                if current_batch and current_tokens + cost > self.token_budget:
+                    batches.append(current_batch)
+                    current_batch = []
+                    current_tokens = 0
+                current_batch.append((idx, crop_hw))
+                current_tokens += cost
+            if current_batch and not self.drop_last:
                 batches.append(current_batch)
-                current_batch = []
-                current_tokens = 0
-            current_batch.append((idx, crop_hw))
-            current_tokens += cost
-
-        if current_batch and not self.drop_last:
-            batches.append(current_batch)
         return batches
 
     def __len__(self) -> int:

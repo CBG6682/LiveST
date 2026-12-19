@@ -263,7 +263,7 @@ class VarlenSharedDecoder(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        """Apply fan-in-correct ICNR initialization to sub-pixel upsampling convolutions."""
+        """Apply ICNR initialization to upsampling convs and restore mixer init."""
         if self.track == "A" and self.track_a_upsample == "r4":
             icnr_init_(
                 self.up_conv1,
@@ -282,6 +282,9 @@ class VarlenSharedDecoder(nn.Module):
                     upscale_factor=2,
                     initializer=_make_fan_in_kaiming_init(0.1),
                 )
+        for m in self.mixers:
+            if m.mixer is not None and hasattr(m.mixer, "reset_parameters"):
+                m.mixer.reset_parameters()
 
     def _fuse_skip(self, feat: Tensor, skip: Tensor | None) -> Tensor:
         if not self.use_skip or skip is None:

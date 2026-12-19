@@ -81,6 +81,11 @@ def main() -> None:
 
     stage_name = f"stage{args.stage}"
     stage_rel_dir = f"checkpoints/track_{cfg.model.track.lower()}/{cfg.model.model_size}/{cfg.train.run_name}/{stage_name}"
+    prev_stage_local_dir = (
+        Path(args.ckpt_dir) / cfg.train.run_name / "stage1"
+        if args.stage == 2
+        else None
+    )
     prev_stage_rel_dir = (
         f"checkpoints/track_{cfg.model.track.lower()}/{cfg.model.model_size}/{cfg.train.run_name}/stage1"
         if args.stage == 2
@@ -109,6 +114,7 @@ def main() -> None:
         patch_size=cfg.model.patch_size,
         seed=cfg.train.seed,
         shuffle=True,
+        shard_offsets=train_ds.shard_offsets,
     )
     collator = VarlenSTVSRCollator(
         track=cfg.model.track,
@@ -143,6 +149,7 @@ def main() -> None:
         max_val_samples=args.max_val_samples,
         prev_stage_rel_dir=prev_stage_rel_dir,
         sampler=sampler,
+        prev_stage_local_dir=prev_stage_local_dir,
     )
 
     assets_dir = Path(args.assets_dir)

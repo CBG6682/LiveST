@@ -7,6 +7,9 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
@@ -24,10 +27,29 @@ from LiveST.Utils.env import check_disk_budget
 from LiveST.Utils.hf_sync import HFStorageManager
 
 
+def _parse_overrides(pairs: list[str] | None) -> dict[str, Any]:
+    """Parse CLI `--set section.key=val` arguments into a nested dict."""
+    overrides: dict[str, Any] = {}
+    if not pairs:
+        return overrides
+    for item in pairs:
+        if "=" not in item:
+            raise ValueError(f"Expected key=value override, got {item!r}.")
+        dotted_key, raw_val = item.split("=", 1)
+        val = yaml.safe_load(raw_val)
+        parts = dotted_key.strip().split(".")
+        cursor = overrides
+        for part in parts[:-1]:
+            cursor = cursor.setdefault(part, {})
+        cursor[parts[-1]] = val
+    return overrides
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Preprocess LiveST datasets with disk budgets.")
     parser.add_argument("--config", type=str, default="Configs/base_track_a.yaml")
     parser.add_argument("--overlay", type=str, nargs="*", default=None)
+    parser.add_argument("--set", dest="overrides", type=str, action="append", default=None, help="Nested key=val override.")
     parser.add_argument(
         "--datasets",
         type=str,
@@ -37,9 +59,44 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--out-root", type=str, default=None, help="Override output root directory.")
     parser.add_argument("--temp-dir", type=str, default=None, help="Override temporary download directory.")
+    parser.add_argument("--pull-hf", action="store_true", help="Pull existing preprocessed datasets from HF Hub.")
     parser.add_argument("--upload-hf", action="store_true", help="Upload processed datasets to HF Hub.")
     parser.add_argument("--skip-existing", action="store_true", help="Skip datasets that already have manifest.json.")
     return parser.parse_args()
+
+
+def _maybe_pull_hf(hf: HFStorageManager, local_dir: Path, dataset_name: str) -> bool:
+    """Download `data/<dataset_name>` from HF Hub if its manifest exists remotely."""
+    if not hf.enabled:
+        return False
+    remote_manifest = f"data/{dataset_name}/manifest.json"
+    try:
+        if not hf.file_exists(remote_manifest):
+            return False
+        print(f"[pull] Downloading data/{dataset_name} from {hf.repo_id} -> {local_dir}")
+        hf.download_folder(f"data/{dataset_name}", local_dir)
+        return (local_dir / "manifest.json").is_file()
+    except Exception as exc:
+        print(f"[warn] Could not pull {dataset_name} from HF: {exc}")
+        return False
+
+
+def _should_skip_dataset(
+    dest: Path,
+    dataset_name: str,
+    hf: HFStorageManager,
+    skip_existing: bool,
+    pull_hf: bool,
+) -> bool:
+    if (dest / "manifest.json").is_file():
+        if skip_existing:
+            print(f"[skip] {dest} already preprocessed.")
+            return True
+        return False
+    if pull_hf and _maybe_pull_hf(hf, dest, dataset_name):
+        print(f"[skip] Pulled {dataset_name} from HF Hub.")
+        return True
+    return False
 
 
 def _maybe_upload(hf: HFStorageManager, local_dir: Path, dataset_name: str) -> None:
@@ -56,7 +113,8 @@ def _maybe_upload(hf: HFStorageManager, local_dir: Path, dataset_name: str) -> N
 
 def main() -> None:
     args = parse_args()
-    cfg = load_config(args.config, overlay_paths=args.overlay)
+    overrides = _parse_overrides(args.overrides)
+    cfg = load_config(args.config, overlay_paths=args.overlay, overrides=overrides)
     data_cfg = cfg.data
 
     out_root = Path(args.out_root) if args.out_root else Path(data_cfg.working_dir) / "data"
@@ -81,9 +139,7 @@ def main() -> None:
 
     if run_all or "vimeo_medium" in selected:
         dest = out_root / "vimeo_medium"
-        if args.skip_existing and (dest / "manifest.json").is_file():
-            print(f"[skip] {dest} already preprocessed.")
-        else:
+        if not _should_skip_dataset(dest, "vimeo_medium", hf, args.skip_existing, args.pull_hf):
             print("[run] Preprocessing bijinc/vimeo-90k-medium...")
             summaries["vimeo_medium"] = preprocess_vimeo_medium(
                 out_dir=str(dest),
@@ -101,9 +157,7 @@ def main() -> None:
 
     if run_all or "vimeo1080p" in selected:
         dest = out_root / "vimeo1080p"
-        if args.skip_existing and (dest / "manifest.json").is_file():
-            print(f"[skip] {dest} already preprocessed.")
-        else:
+        if not _should_skip_dataset(dest, "vimeo1080p", hf, args.skip_existing, args.pull_hf):
             print("[run] Preprocessing danjacobellis/vimeo1080p...")
             summaries["vimeo1080p"] = preprocess_vimeo1080p(
                 out_dir=str(dest),
@@ -122,9 +176,7 @@ def main() -> None:
 
     if run_all or "vid4" in selected:
         dest = out_root / "vid4"
-        if args.skip_existing and (dest / "manifest.json").is_file():
-            print(f"[skip] {dest} already preprocessed.")
-        else:
+        if not _should_skip_dataset(dest, "vid4", hf, args.skip_existing, args.pull_hf):
             print("[run] Preprocessing Vid4...")
             summaries["vid4"] = preprocess_vid4(
                 out_dir=str(dest),
@@ -133,15 +185,14 @@ def main() -> None:
                 repo_id=data_cfg.eval_vid4_repo,
                 filename=data_cfg.eval_vid4_file,
                 token=token,
+                window_skip=cfg.eval.vid4_window_skip,
             )
             if args.upload_hf:
                 _maybe_upload(hf, dest, "vid4")
 
     if run_all or "vimeo_test_full" in selected:
         dest = out_root / "vimeo_test_full"
-        if args.skip_existing and (dest / "manifest.json").is_file():
-            print(f"[skip] {dest} already preprocessed.")
-        else:
+        if not _should_skip_dataset(dest, "vimeo_test_full", hf, args.skip_existing, args.pull_hf):
             print("[run] Preprocessing paschalc24/vimeo-90k-test-full...")
             summaries["vimeo_test_full"] = preprocess_vimeo_test_full(
                 out_dir=str(dest),
@@ -160,8 +211,7 @@ def main() -> None:
     ):
         if (run_all or opt_name in selected) and opt_path:
             dest = out_root / opt_name
-            if args.skip_existing and (dest / "manifest.json").is_file():
-                print(f"[skip] {dest} already preprocessed.")
+            if _should_skip_dataset(dest, opt_name, hf, args.skip_existing, args.pull_hf):
                 continue
             print(f"[run] Preprocessing optional local video folder: {opt_name} ({opt_path})")
             summaries[opt_name] = preprocess_video_folder(

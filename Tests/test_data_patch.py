@@ -15,6 +15,7 @@ except ImportError:
     HAS_VARLEN_CONV = False
 
 from LiveST.Data.collator import VarlenSTVSRBatch, VarlenSTVSRCollator
+from LiveST.Data.dataset import TokenBudgetBatchSampler
 
 requires_cuda_kernels = pytest.mark.skipif(
     not (torch.cuda.is_available() and HAS_VARLEN_CONV),
@@ -114,3 +115,60 @@ def test_collator_inference_mode_without_gt() -> None:
     assert batch.gt_lr_mid is None
     assert batch.cu_lr_mid is None
     assert batch.orig_hr_hw.tolist() == [[180, 320]]
+
+
+def test_token_budget_sampler_shard_locality_and_coverage() -> None:
+    """Verify shard_window=1 keeps every batch inside a single shard and covers all samples."""
+    offsets = [0, 20, 40, 60]
+    sampler = TokenBudgetBatchSampler(
+        num_samples=60,
+        crop_sizes=[(128, 128)],
+        token_budget=512,
+        track="A",
+        patch_size=4,
+        seed=42,
+        shuffle=True,
+        drop_last=False,
+        shard_offsets=offsets,
+        shard_window=1,
+    )
+
+    batches = list(sampler)
+    assert len(batches) > 0
+
+    def _shard_of(idx: int) -> int:
+        for shard_idx in range(len(offsets) - 1):
+            if offsets[shard_idx] <= idx < offsets[shard_idx + 1]:
+                return shard_idx
+        raise AssertionError(f"Index {idx} out of bounds for offsets {offsets}.")
+
+    seen: list[int] = []
+    for batch in batches:
+        shard_ids = {_shard_of(sample_idx) for sample_idx, _ in batch}
+        assert len(shard_ids) == 1, f"Batch crossed shard boundaries: {shard_ids}"
+        seen.extend(sample_idx for sample_idx, _ in batch)
+
+    assert sorted(seen) == list(range(60))
+
+
+def test_token_budget_sampler_set_epoch_preserves_cursor_on_resume() -> None:
+    """Verify set_epoch preserves cursor when re-entering the same epoch and resets on next."""
+    sampler = TokenBudgetBatchSampler(
+        num_samples=60,
+        crop_sizes=[(128, 128)],
+        token_budget=512,
+        track="A",
+        patch_size=4,
+        seed=42,
+        shard_offsets=[0, 20, 40, 60],
+        shard_window=1,
+    )
+    sampler.load_state_dict({"epoch": 2, "cursor": 4})
+
+    sampler.set_epoch(2)
+    assert sampler.epoch == 2
+    assert sampler.cursor == 4
+
+    sampler.set_epoch(3)
+    assert sampler.epoch == 3
+    assert sampler.cursor == 0
