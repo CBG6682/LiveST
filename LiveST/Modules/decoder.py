@@ -231,6 +231,7 @@ class VarlenSharedDecoder(nn.Module):
             self.mixers = nn.ModuleList()
             self.refine = None
             self.refine_act = None
+            self.norm_out = VarlenRMSNorm(self.c_t)
             self.up_conv2 = None
             self.ps2 = None
         else:
@@ -251,6 +252,7 @@ class VarlenSharedDecoder(nn.Module):
                 self.c0, self.c0, kernel_size=3, stride=1, dtype=torch.float32
             )
             self.refine_act = nn.PReLU(num_parameters=self.c0)
+            self.norm_out = VarlenRMSNorm(self.c0)
             self.up_conv2 = VarlenConv2d(
                 self.c0,
                 4 * self.in_patch_channels,
@@ -260,6 +262,9 @@ class VarlenSharedDecoder(nn.Module):
             )
             self.ps2 = VarlenPixelShuffle(upscale_factor=2)
 
+        self.res_scale = nn.Parameter(
+            torch.full((self.in_patch_channels,), 0.1, dtype=torch.float32)
+        )
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -285,6 +290,8 @@ class VarlenSharedDecoder(nn.Module):
         for m in self.mixers:
             if m.mixer is not None and hasattr(m.mixer, "reset_parameters"):
                 m.mixer.reset_parameters()
+        nn.init.ones_(self.norm_out.weight)
+        nn.init.constant_(self.res_scale, 0.1)
 
     def _fuse_skip(self, feat: Tensor, skip: Tensor | None) -> Tensor:
         if not self.use_skip or skip is None:
@@ -324,8 +331,10 @@ class VarlenSharedDecoder(nn.Module):
 
         if self.track == "A" and self.track_a_upsample == "r4":
             x = self._fuse_skip(f_3b, s_stem_3b)
+            x = self.norm_out(x)
             x, cu_x, hw_x = self.up_conv1(x, cu_3b, hw_3b)
             pred_res, cu_hr, hw_hr = self.ps1(x, cu_x, hw_x, target_hw=target_hr_hw)
+            pred_res = pred_res * self.res_scale.to(pred_res.dtype)
             return pred_res.to(f_3b.dtype), cu_hr, hw_hr
 
         if self.track == "A":
@@ -357,8 +366,10 @@ class VarlenSharedDecoder(nn.Module):
         assert self.up_conv2 is not None and self.ps2 is not None
         x_ref, cu_mid, hw_mid = self.refine(x, cu_mid, hw_mid)
         x = x + self.refine_act(x_ref.to(f_3b.dtype))
+        x = self.norm_out(x)
         x, cu_mid, hw_mid = self.up_conv2(x, cu_mid, hw_mid)
         pred_res, cu_hr, hw_hr = self.ps2(x, cu_mid, hw_mid, target_hw=target_hr_hw)
+        pred_res = pred_res * self.res_scale.to(pred_res.dtype)
         return pred_res.to(f_3b.dtype), cu_hr, hw_hr
 
 
@@ -399,6 +410,10 @@ class AuxLRHead(nn.Module):
                 dtype=torch.float32,
             )
 
+        self.norm_out = VarlenRMSNorm(self.c_t)
+        self.res_scale = nn.Parameter(
+            torch.full((self.in_patch_channels,), 0.1, dtype=torch.float32)
+        )
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -413,6 +428,8 @@ class AuxLRHead(nn.Module):
             init_fn = _make_fan_in_kaiming_init(0.01)
             with torch.no_grad():
                 init_fn(self.conv.weight)
+        nn.init.ones_(self.norm_out.weight)
+        nn.init.constant_(self.res_scale, 0.1)
 
     def forward(
         self,
@@ -431,11 +448,13 @@ class AuxLRHead(nn.Module):
         """
         if f_mid.shape[0] == 0:
             return f_mid.new_empty((0, self.in_patch_channels))
+        x_in = self.norm_out(f_mid)
         if self.track == "B":
             assert self.up_conv is not None and self.ps is not None
-            x, cu_x, hw_x = self.up_conv(f_mid, cu_mid, hw_mid)
+            x, cu_x, hw_x = self.up_conv(x_in, cu_mid, hw_mid)
             out, _, _ = self.ps(x, cu_x, hw_x, target_hw=target_lr_hw)
         else:
             assert self.conv is not None
-            out, _, _ = self.conv(f_mid, cu_mid, hw_mid)
+            out, _, _ = self.conv(x_in, cu_mid, hw_mid)
+        out = out * self.res_scale.to(out.dtype)
         return out.to(f_mid.dtype)
