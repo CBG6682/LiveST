@@ -34,11 +34,13 @@ class VarlenTrunkBlock(nn.Module):
         mlp_ratio: float = 2.0,
         use_peg: bool = True,
         use_attn: bool = True,
+        use_pair_attn: bool = False,
     ) -> None:
         super().__init__()
         self.dim = int(dim)
         self.use_peg = bool(use_peg)
         self.use_attn = bool(use_attn)
+        self.use_pair_attn = bool(use_pair_attn)
 
         self.peg = VarlenPEG(self.dim, kernel_size=3) if self.use_peg else None
         if self.use_attn:
@@ -81,7 +83,13 @@ class VarlenTrunkBlock(nn.Module):
             x = self.peg(x, cu_seqlens, grid_hw, meta=conv_meta)
         if self.attn is not None and self.norm1 is not None:
             x_q = self.norm1(x).to(torch.float16).contiguous()
-            cu_q = cu_seqlens.contiguous()
+            # Pair consecutive frames (t, t+1) for zero-copy joint attention.
+            if self.use_pair_attn and (cu_seqlens.numel() - 1) % 2 == 0:
+                cu_q = cu_seqlens[::2].contiguous()
+                max_seqlen_eff = 2 * max_seqlen
+            else:
+                cu_q = cu_seqlens.contiguous()
+                max_seqlen_eff = max_seqlen
             if cos_2d is not None and sin_2d is not None:
                 attn_out = varlen_vision_self_gqa(
                     x=x_q,
@@ -90,13 +98,13 @@ class VarlenTrunkBlock(nn.Module):
                     cu_seqlens=cu_q,
                     cos=cos_2d.to(torch.float16).contiguous(),
                     sin=sin_2d.to(torch.float16).contiguous(),
-                    max_seqlen=max_seqlen,
+                    max_seqlen=max_seqlen_eff,
                     h_q=self.attn.num_heads_q,
                     h_kv=self.attn.num_heads_kv,
                 )
             else:
                 cos, sin = (
-                    rope_1d.get_cos_sin(seq_len=max_seqlen, device=x_q.device, dtype=torch.float16)
+                    rope_1d.get_cos_sin(seq_len=max_seqlen_eff, device=x_q.device, dtype=torch.float16)
                     if rope_1d is not None
                     else (None, None)
                 )
@@ -105,7 +113,7 @@ class VarlenTrunkBlock(nn.Module):
                     w_qkv=self.attn.qkv_proj.weight.to(torch.float16),
                     w_out=self.attn.out_proj.weight.to(torch.float16),
                     cu_seqlens_q=cu_q,
-                    max_seqlen_q=max_seqlen,
+                    max_seqlen_q=max_seqlen_eff,
                     h_q=self.attn.num_heads_q,
                     h_kv=self.attn.num_heads_kv,
                     cos=cos,
@@ -132,6 +140,8 @@ class VarlenTrunk(nn.Module):
         peg_every_n: int = 2,
         use_attn: bool = True,
         use_rope_2d: bool = True,
+        use_pair_attn: bool = True,
+        use_frame_embed: bool = True,
     ) -> None:
         super().__init__()
         if depth <= 0:
@@ -142,8 +152,15 @@ class VarlenTrunk(nn.Module):
         self.dim = int(dim)
         self.depth = int(depth)
         self.use_rope_2d = bool(use_rope_2d)
+        self.use_pair_attn = bool(use_pair_attn)
+        self.use_frame_embed = bool(use_frame_embed)
         self.rope_2d: RoPE2D | None = (
             RoPE2D(head_dim=64) if (self.use_rope_2d and use_attn) else None
+        )
+        self.frame_emb: nn.Embedding | None = (
+            nn.Embedding(2, self.dim)
+            if (self.use_pair_attn and self.use_frame_embed and use_attn)
+            else None
         )
         self.blocks = nn.ModuleList(
             [
@@ -154,12 +171,19 @@ class VarlenTrunk(nn.Module):
                     mlp_ratio=mlp_ratio,
                     use_peg=use_peg and (idx % peg_every_n == 0),
                     use_attn=use_attn,
+                    use_pair_attn=self.use_pair_attn and (idx % 2 == 1),
                 )
                 for idx in range(self.depth)
             ]
         )
         self.has_any_peg = any(block.peg is not None for block in self.blocks)
         self.norm_out = VarlenRMSNorm(self.dim)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        """Initialize trunk-level embeddings."""
+        if self.frame_emb is not None:
+            nn.init.trunc_normal_(self.frame_emb.weight, std=0.02)
 
     def forward(
         self,
@@ -168,6 +192,7 @@ class VarlenTrunk(nn.Module):
         grid_hw: Tensor,
         max_seqlen: int,
         coords: Tensor | None = None,
+        tr_frame_id: Tensor | None = None,
     ) -> Tensor:
         """Run the stacked varlen trunk encoder.
 
@@ -176,6 +201,7 @@ class VarlenTrunk(nn.Module):
             cu_seqlens: [2B+1] (int32)
             grid_hw: [2B, 2] (int32)
             coords: [L_tr, 2] (fp32) | None
+            tr_frame_id: [L_tr] (int64) | None
         """
         if x.shape[0] == 0:
             return x
@@ -184,7 +210,16 @@ class VarlenTrunk(nn.Module):
         sin_2d: Tensor | None = None
         if self.rope_2d is not None and coords is not None:
             cos_2d, sin_2d = self.rope_2d(coords, dtype=torch.float16)
+        frame_emb_added = False
         for block in self.blocks:
+            if (
+                not frame_emb_added
+                and block.use_pair_attn
+                and self.frame_emb is not None
+                and tr_frame_id is not None
+            ):
+                x = x + self.frame_emb(tr_frame_id).to(x.dtype)
+                frame_emb_added = True
             x = block(
                 x,
                 cu_seqlens=cu_seqlens,

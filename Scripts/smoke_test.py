@@ -132,7 +132,12 @@ def _step_4_stage1_train_and_resume(
         _make_synthetic_triplet(128, 160, seed=3),
         _make_synthetic_triplet(160, 160, seed=4),
     ]
-    collator = VarlenSTVSRCollator(track=cfg.model.track, patch_size=cfg.model.patch_size, dtype=torch.float16)
+    collator = VarlenSTVSRCollator(
+        track=cfg.model.track,
+        patch_size=cfg.model.patch_size,
+        dtype=torch.float16,
+        interp_kv_stride=cfg.model.interp_kv_stride,
+    )
     half_steps = max(2, int(cfg.train.stage1_steps) // 2)
     full_steps = int(cfg.train.stage1_steps)
 
@@ -190,7 +195,12 @@ def _step_5_stage2_train_and_eval(
         _make_synthetic_triplet(192, 192, seed=12),
     ]
     val_samples = [_make_synthetic_triplet(128, 128, seed=99)]
-    collator = VarlenSTVSRCollator(track=cfg.model.track, patch_size=cfg.model.patch_size, dtype=torch.float16)
+    collator = VarlenSTVSRCollator(
+        track=cfg.model.track,
+        patch_size=cfg.model.patch_size,
+        dtype=torch.float16,
+        interp_kv_stride=cfg.model.interp_kv_stride,
+    )
     loader = _build_dummy_loader(samples, collator, batch_size=2, num_batches=2)
 
     cfg.train.resume = False
@@ -216,7 +226,12 @@ def _step_6_model_parity_and_complexity(cfg: ExperimentConfig, device: torch.dev
     for track in ("A", "B"):
         mcfg = cfg.model.__class__(**{**cfg.model.__dict__, "track": track})
         model = build_litest_k(mcfg).to(device).eval()
-        collator = VarlenSTVSRCollator(track=track, patch_size=mcfg.patch_size, dtype=torch.float16)
+        collator = VarlenSTVSRCollator(
+            track=track,
+            patch_size=mcfg.patch_size,
+            dtype=torch.float16,
+            interp_kv_stride=mcfg.interp_kv_stride,
+        )
 
         s1 = _make_synthetic_triplet(128, 128, seed=21)
         s2 = _make_synthetic_triplet(192, 192, seed=22)

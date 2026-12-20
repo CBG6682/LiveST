@@ -46,8 +46,24 @@ def plot_training_curves(
         return dest
 
     steps = [h.get("step", i) for i, h in enumerate(history)]
-    loss_keys = [k for k in ("loss_total", "loss_t", "loss_t1", "loss_mid", "loss_aux_lr", "loss_temp") if any(k in h for h in history)]
-    has_psnr = any("val_psnr" in h for h in history)
+    loss_keys = [
+        k
+        for k in (
+            "loss_total",
+            "loss_t",
+            "loss_t1",
+            "loss_mid",
+            "loss_aux_lr",
+            "loss_aux_enc",
+            "loss_temp",
+            "loss_edge",
+            "loss_fft",
+        )
+        if any(k in h for h in history)
+    ]
+    has_val_psnr = any("val_psnr" in h for h in history)
+    has_extra_val_psnr = any("extra_val_psnr" in h for h in history)
+    has_psnr = has_val_psnr or has_extra_val_psnr
 
     ncols = 2 if has_psnr else 1
     fig, axes = plt.subplots(1, ncols, figsize=(6.5 * ncols, 4.5))
@@ -66,9 +82,22 @@ def plot_training_curves(
 
     if has_psnr:
         ax_psnr = axes[1]
-        xs = [h.get("step", i) for i, h in enumerate(history) if "val_psnr" in h]
-        ys = [h["val_psnr"] for h in history if "val_psnr" in h]
-        ax_psnr.plot(xs, ys, marker="o", color="tab:green", linewidth=1.8, label="Val Center PSNR")
+        if has_val_psnr:
+            xs = [h.get("step", i) for i, h in enumerate(history) if "val_psnr" in h]
+            ys = [h["val_psnr"] for h in history if "val_psnr" in h]
+            ax_psnr.plot(xs, ys, marker="o", color="tab:green", linewidth=1.8, label="Val Center PSNR")
+        if has_extra_val_psnr:
+            xs_ext = [h.get("step", i) for i, h in enumerate(history) if "extra_val_psnr" in h]
+            ys_ext = [h["extra_val_psnr"] for h in history if "extra_val_psnr" in h]
+            ax_psnr.plot(
+                xs_ext,
+                ys_ext,
+                marker="s",
+                linestyle="--",
+                color="tab:orange",
+                linewidth=1.6,
+                label="Extra Val Center PSNR",
+            )
         ax_psnr.set_xlabel("Step")
         ax_psnr.set_ylabel("PSNR (dB)")
         ax_psnr.set_title(f"{title} — Validation PSNR")

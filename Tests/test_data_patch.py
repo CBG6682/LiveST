@@ -74,7 +74,13 @@ def test_collator_varlen_multi_crop_metadata(
     crop_b: tuple[int, int],
 ) -> None:
     """Verify VarlenSTVSRCollator builds consistent 2B/3B indices and metadata."""
-    collator = VarlenSTVSRCollator(track=track, patch_size=4, dtype=torch.float16, include_gt=True)
+    collator = VarlenSTVSRCollator(
+        track=track,
+        patch_size=4,
+        dtype=torch.float16,
+        include_gt=True,
+        interp_kv_stride=1,
+    )
     samples = [_make_triplet(*crop_a, seed=1), _make_triplet(*crop_b, seed=2)]
     batch = collator(samples)
 
@@ -98,6 +104,22 @@ def test_collator_varlen_multi_crop_metadata(
     assert batch.max_seqlen_tr > 0
     assert batch.max_seqlen_kv > 0
     assert batch.max_seqlen_dec_mid > 0
+
+    # Verify Round 10 zero-sync midpoint metadata and interp_kv_stride=1 coordinates.
+    l_tr_2b = int(batch.cu_tr[-1].item())
+    assert batch.l_tr_2b == l_tr_2b
+    assert batch.tr_frame_id is not None
+    assert batch.tr_frame_id.shape == (l_tr_2b,)
+    assert batch.tr_frame_id.dtype == torch.int64
+    assert set(batch.tr_frame_id.unique().tolist()) == {0, 1}
+    assert batch.l_dec_2b > 0
+    assert batch.cu_dec_mid is not None and batch.cu_dec_mid.shape == (3,)
+    assert batch.hw_dec_mid is not None and batch.hw_dec_mid.shape == (2, 2)
+    assert batch.coords_kv is not None
+    assert batch.coords_kv.shape == (l_tr_2b, 2)
+    assert batch.coords_kv.dtype == torch.float32
+    assert batch.coords_tr is not None
+    assert torch.allclose(batch.coords_kv, batch.coords_tr, atol=0.0)
 
 
 @requires_cuda_kernels

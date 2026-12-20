@@ -40,6 +40,10 @@ def test_checkpoint_save_load_rng_and_step(tmp_path: Path) -> None:
     scheduler.step()
     ema.update(model)
 
+    sample_history = [
+        {"step": 10.0, "loss_total": 0.42, "val_psnr_center": 28.1},
+        {"step": 42.0, "loss_total": 0.25, "val_psnr_center": 28.75},
+    ]
     mgr = CheckpointManager(local_dir=tmp_path / "ckpt")
     mgr.save(
         slot="last",
@@ -51,6 +55,7 @@ def test_checkpoint_save_load_rng_and_step(tmp_path: Path) -> None:
         epoch=3,
         best_metric=28.75,
         sampler_state={"epoch": 3, "offset": 12},
+        history=sample_history,
         sync_hf=False,
     )
 
@@ -85,6 +90,7 @@ def test_checkpoint_save_load_rng_and_step(tmp_path: Path) -> None:
     assert state["epoch"] == 3
     assert state["best_metric"] == 28.75
     assert state["sampler"] == {"epoch": 3, "offset": 12}
+    assert state["history"] == sample_history
 
     for k, v in model.state_dict().items():
         assert torch.allclose(v, model_r.state_dict()[k], atol=0.0)
@@ -153,6 +159,10 @@ def test_stage2_warm_start_isolates_prev_stage_local_dir(tmp_path: Path) -> None
     stage1_opt = torch.optim.AdamW(stage1_model.parameters(), lr=1e-3)
     for _ in range(3):
         stage1_ema.update(stage1_model)
+    # Diverge raw model weights from EMA weights to verify warm-start prefers ema.safetensors.
+    with torch.no_grad():
+        for param in stage1_model.parameters():
+            param.add_(1.0)
 
     stage1_dir = tmp_path / "run" / "stage1"
     stage1_mgr = CheckpointManager(local_dir=stage1_dir)
@@ -164,6 +174,7 @@ def test_stage2_warm_start_isolates_prev_stage_local_dir(tmp_path: Path) -> None
         step=25,
         epoch=2,
         best_metric=29.5,
+        history=[{"step": 25.0, "val_psnr_center": 29.5}],
         sync_hf=False,
     )
 
@@ -186,9 +197,9 @@ def test_stage2_warm_start_isolates_prev_stage_local_dir(tmp_path: Path) -> None
     assert state["loaded"] is True
     assert Path(state["source"]) == stage1_dir / "best"
     assert not (stage2_dir / "best").exists()
-    assert stage2_ema.num_updates == 0
+    assert stage2_ema.num_updates == 3
+    assert state["history"] is None
 
-    for k, v in stage1_model.state_dict().items():
-        assert torch.allclose(v, stage2_model.state_dict()[k], atol=0.0)
     for k, v in stage1_ema.module.state_dict().items():
+        assert torch.allclose(v, stage2_model.state_dict()[k], atol=0.0)
         assert torch.allclose(v, stage2_ema.module.state_dict()[k], atol=0.0)

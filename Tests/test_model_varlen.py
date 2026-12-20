@@ -47,6 +47,10 @@ def _tiny_cfg(
         use_rope_2d=True,
         use_frame_embed=True,
         use_gated_mid_skip=True,
+        use_trunk_pair_attn=True,
+        interp_kv_stride=1,
+        use_gated_mid_bicubic=True,
+        use_aux_enc_head=True,
     )
 
 
@@ -69,7 +73,13 @@ def test_varlen_batch_parity_two_crops(track: str) -> None:
         .cuda()
         .eval()
     )
-    collator = VarlenSTVSRCollator(track=track, patch_size=4, dtype=torch.float16, include_gt=True)
+    collator = VarlenSTVSRCollator(
+        track=track,
+        patch_size=4,
+        dtype=torch.float16,
+        include_gt=True,
+        interp_kv_stride=1,
+    )
 
     s1 = _make_triplet(128, 128, seed=10)
     s2 = _make_triplet(192, 192, seed=20)
@@ -81,14 +91,18 @@ def test_varlen_batch_parity_two_crops(track: str) -> None:
         out_1 = model(collator([s1]).to("cuda"))
         out_2 = model(collator([s2]).to("cuda"))
 
-    # Verify precomputed 2D RoPE coordinates and KV frame IDs.
+    # Verify precomputed 2D RoPE coordinates, trunk frame IDs, and KV frame IDs (stride=1).
     l_tr = int(b_packed.cu_tr[-1].item())
     l_mid = int(b_packed.cu_mid_tr[-1].item())
-    l_kv = sum(((int(h) + 1) // 2) * ((int(w) + 1) // 2) for h, w in b_packed.hw_tr.tolist())
+    l_kv = sum(int(h) * int(w) for h, w in b_packed.hw_tr.tolist())
     assert b_packed.coords_tr is not None
     assert b_packed.coords_mid_tr is not None
     assert b_packed.coords_kv is not None
     assert b_packed.kv_frame_id is not None
+    assert b_packed.tr_frame_id is not None
+    assert b_packed.tr_frame_id.shape == (l_tr,)
+    assert b_packed.tr_frame_id.dtype == torch.int64
+    assert set(b_packed.tr_frame_id.unique().tolist()).issubset({0, 1})
     assert b_packed.coords_tr.shape == (l_tr, 2)
     assert b_packed.coords_tr.dtype == torch.float32
     assert b_packed.coords_mid_tr.shape == (l_mid, 2)
@@ -124,7 +138,13 @@ def test_gradient_flow_no_nan_inf(track: str) -> None:
         .train()
     )
     criterion = LiteSTKLoss(TrainConfig()).cuda()
-    collator = VarlenSTVSRCollator(track=track, patch_size=4, dtype=torch.float16, include_gt=True)
+    collator = VarlenSTVSRCollator(
+        track=track,
+        patch_size=4,
+        dtype=torch.float16,
+        include_gt=True,
+        interp_kv_stride=1,
+    )
 
     batch = collator([_make_triplet(128, 128, seed=3), _make_triplet(128, 160, seed=4)]).to("cuda")
     with torch.amp.autocast("cuda", dtype=torch.float16):
@@ -132,6 +152,7 @@ def test_gradient_flow_no_nan_inf(track: str) -> None:
         loss, logs = criterion(out, batch, stage=2)
 
     assert torch.isfinite(loss), f"Non-finite loss: {logs}"
+    assert out.aux_lr_enc is not None
     loss.backward()
 
     grad_names: set[str] = set()
@@ -143,11 +164,14 @@ def test_gradient_flow_no_nan_inf(track: str) -> None:
         grad_names.add(name)
     assert len(grad_names) > 0
     for expected in (
+        "trunk.frame_emb.weight",
         "interpolator.frame_emb.weight",
+        "decoder.mid_bic_conv.weight",
         "mid_skip_gate.weight",
         "mid_skip_gate.bias",
     ):
         assert expected in grad_names, f"Expected parameter missing from grad check: {expected}"
+    assert any(n.startswith("aux_enc_head.") for n in grad_names)
     assert any(n.startswith("decoder.mixers.0.") for n in grad_names)
     assert any(n.startswith("decoder.mixers.1.") for n in grad_names)
 
@@ -157,7 +181,13 @@ def test_gradient_flow_no_nan_inf(track: str) -> None:
 def test_full_720p_single_sample_and_trunk_grid(track: str) -> None:
     """Verify B=1 full 720x1280 output and shared 45x80 trunk grid for both tracks."""
     model = build_litest_k(_tiny_cfg(track=track, decoder_mixer="none")).cuda().eval()
-    collator = VarlenSTVSRCollator(track=track, patch_size=4, dtype=torch.float16, include_gt=False)
+    collator = VarlenSTVSRCollator(
+        track=track,
+        patch_size=4,
+        dtype=torch.float16,
+        include_gt=False,
+        interp_kv_stride=1,
+    )
 
     h_lr, w_lr = (180, 320) if track == "A" else (360, 640)
     sample = {
@@ -179,6 +209,7 @@ def test_full_720p_single_sample_and_trunk_grid(track: str) -> None:
     assert out.pred_mid.shape == (expected_hr_tokens, 48)
     assert out.pred_t1.shape == (expected_hr_tokens, 48)
     assert out.aux_lr_mid is None
+    assert out.aux_lr_enc is None
     assert torch.isfinite(out.pred_mid).all()
 
 
@@ -192,5 +223,9 @@ def test_litestk_config_class_importable() -> None:
     assert cfg.use_rope_2d is True
     assert cfg.use_frame_embed is True
     assert cfg.use_gated_mid_skip is True
+    assert cfg.use_trunk_pair_attn is True
+    assert cfg.interp_kv_stride == 1
+    assert cfg.use_gated_mid_bicubic is True
+    assert cfg.use_aux_enc_head is True
     if HAS_ALL_KERNELS:
         assert LiteSTK is not None

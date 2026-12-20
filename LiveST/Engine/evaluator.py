@@ -16,6 +16,19 @@ from LiveST.Utils.config import EvalConfig, ModelConfig
 from LiveST.Utils.metrics import LPIPSMetric, compute_psnr, compute_ssim, compute_warping_error
 
 _INDEPENDENT_TRIPLET_CLIPS = {"vimeo90k_test", "vimeo_medium"}
+_GENERIC_CLIP_NAMES = {"", "default", "gt", "hr", "truth", "original", "frames"}
+
+
+def _resolve_clip_key(sample: dict[str, Any]) -> str:
+    """Resolve a stable clip identifier, inferring a prefix from `sample_id` when `clip_name` is generic."""
+    raw_name = sample.get("clip_name", "")
+    clip_name = "" if raw_name is None else str(raw_name).strip()
+    if clip_name.lower() in _GENERIC_CLIP_NAMES:
+        sample_id = str(sample.get("sample_id", "")).strip()
+        if "_" in sample_id:
+            return sample_id.rsplit("_", 1)[0]
+        return clip_name or "default"
+    return clip_name
 
 
 class STVSREvaluator:
@@ -39,6 +52,7 @@ class STVSREvaluator:
             patch_size=model_cfg.patch_size,
             dtype=self.dtype,
             include_gt=True,
+            interp_kv_stride=model_cfg.interp_kv_stride,
         )
         self._lpips: LPIPSMetric | None = None
 
@@ -136,7 +150,7 @@ class STVSREvaluator:
                 lpips_scores.append(lpips_metric(pred_mid, gt_mid, crop_border=border))
 
             if do_tof:
-                clip_name = str(sample.get("clip_name", "default"))
+                clip_name = _resolve_clip_key(sample)
                 if clip_name in _INDEPENDENT_TRIPLET_CLIPS:
                     err = compute_warping_error(
                         [pred_t, pred_mid, pred_t1],
@@ -152,10 +166,16 @@ class STVSREvaluator:
                         )
                     else:
                         prev_pred, prev_gt = prev_pair[clip_name]
-                        err = compute_warping_error(
-                            [prev_pred, pred_mid, pred_t1],
-                            [prev_gt, gt_mid, gt_t1],
-                        )
+                        if prev_pred.shape == pred_mid.shape == prev_gt.shape == gt_mid.shape:
+                            err = compute_warping_error(
+                                [prev_pred, pred_mid, pred_t1],
+                                [prev_gt, gt_mid, gt_t1],
+                            )
+                        else:
+                            err = compute_warping_error(
+                                [pred_t, pred_mid, pred_t1],
+                                [gt_t, gt_mid, gt_t1],
+                            )
                     prev_pair[clip_name] = (pred_t1, gt_t1)
                     tof_sum[clip_name] = tof_sum.get(clip_name, 0.0) + 2.0 * err
                     tof_cnt[clip_name] = tof_cnt.get(clip_name, 0) + 2

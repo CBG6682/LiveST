@@ -13,6 +13,20 @@ from torch import Tensor
 
 from LiveST.Utils.metrics import LPIPSMetric, compute_psnr, compute_ssim, compute_warping_error
 
+_INDEPENDENT_TRIPLET_CLIPS = {"vimeo90k_test", "vimeo_medium"}
+_GENERIC_CLIP_NAMES = {"", "default", "gt", "hr", "truth", "original", "frames"}
+
+
+def _resolve_clip_key(sample: dict[str, Any]) -> str:
+    """Resolve a clip identifier, falling back to `sample_id` prefix for generic folder names."""
+    clip_name = str(sample.get("clip_name", sample.get("clip", "")))
+    if clip_name.lower() in _GENERIC_CLIP_NAMES:
+        sample_id = str(sample.get("sample_id", ""))
+        if "_" in sample_id:
+            return sample_id.rsplit("_", 1)[0]
+        return clip_name or "default"
+    return clip_name
+
 
 @dataclass(frozen=True)
 class BaselineEntry:
@@ -263,8 +277,9 @@ def evaluate_baseline_predictor(
     psnr_end: list[float] = []
     ssim_end: list[float] = []
     lpips_scores: list[float] = []
-    clip_preds: dict[str, list[Tensor]] = {}
-    clip_gts: dict[str, list[Tensor]] = {}
+    prev_pair: dict[str, tuple[Tensor, Tensor]] = {}
+    tof_sum: dict[str, float] = {}
+    tof_cnt: dict[str, int] = {}
 
     for idx in range(n_total):
         sample = dataset[idx]
@@ -292,12 +307,30 @@ def evaluate_baseline_predictor(
         )
 
         if lpips_metric is not None:
-            lpips_scores.append(lpips_metric(pred_mid, gt_mid))
+            lpips_scores.append(lpips_metric(pred_mid, gt_mid, crop_border=crop_border))
 
-        if compute_tof and "clip" in sample:
-            clip_id = str(sample["clip"])
-            clip_preds.setdefault(clip_id, []).extend([pred_t, pred_mid, pred_t1])
-            clip_gts.setdefault(clip_id, []).extend([gt_t, gt_mid, gt_t1])
+        if compute_tof:
+            clip_id = _resolve_clip_key(sample)
+            if clip_id in _INDEPENDENT_TRIPLET_CLIPS:
+                err = compute_warping_error([pred_t, pred_mid, pred_t1], [gt_t, gt_mid, gt_t1])
+            else:
+                prev = prev_pair.get(clip_id)
+                if (
+                    prev is not None
+                    and prev[0].shape == pred_mid.shape
+                    and prev[1].shape == gt_mid.shape
+                    and prev[0].shape == prev[1].shape
+                ):
+                    prev_pred, prev_gt = prev
+                    err = compute_warping_error(
+                        [prev_pred, pred_mid, pred_t1],
+                        [prev_gt, gt_mid, gt_t1],
+                    )
+                else:
+                    err = compute_warping_error([pred_t, pred_mid, pred_t1], [gt_t, gt_mid, gt_t1])
+                prev_pair[clip_id] = (pred_t1, gt_t1)
+            tof_sum[clip_id] = tof_sum.get(clip_id, 0.0) + 2.0 * err
+            tof_cnt[clip_id] = tof_cnt.get(clip_id, 0) + 2
 
     # Measure inference latency on the first sample with proper warmup and CUDA sync.
     probe_sample = dataset[0]
@@ -328,10 +361,10 @@ def evaluate_baseline_predictor(
     fps = float(1000.0 / median_ms) if median_ms > 0.0 else 0.0
 
     tof_vals: list[float] = []
-    if compute_tof and clip_preds:
-        for clip_id in sorted(clip_preds.keys()):
-            if len(clip_preds[clip_id]) >= 2:
-                tof_vals.append(compute_warping_error(clip_preds[clip_id], clip_gts[clip_id]))
+    if compute_tof and tof_cnt:
+        for clip_id in sorted(tof_cnt.keys()):
+            if tof_cnt[clip_id] > 0:
+                tof_vals.append(tof_sum[clip_id] / float(tof_cnt[clip_id]))
 
     result: dict[str, Any] = {
         "name": name,

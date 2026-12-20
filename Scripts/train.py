@@ -54,6 +54,7 @@ def main() -> None:
     parser.add_argument("--stage", type=int, choices=[1, 2], default=1, help="Training stage (1=pretrain, 2=finetune).")
     parser.add_argument("--data-dir", type=str, required=True, help="Directory with preprocessed parquet shards.")
     parser.add_argument("--val-dir", type=str, default=None, help="Optional validation shard directory.")
+    parser.add_argument("--extra-val-dir", type=str, default=None, help="Optional secondary validation shard directory.")
     parser.add_argument("--ckpt-dir", type=str, default="Checkpoints", help="Local checkpoint root directory.")
     parser.add_argument("--assets-dir", type=str, default="Assets", help="Directory to save training curve plots.")
     parser.add_argument("--max-steps", type=int, default=None, help="Optional cap on training steps.")
@@ -121,6 +122,7 @@ def main() -> None:
         patch_size=cfg.model.patch_size,
         dtype=torch.float16 if use_amp else torch.float32,
         include_gt=True,
+        interp_kv_stride=cfg.model.interp_kv_stride,
     )
     train_loader = DataLoader(
         train_ds,
@@ -131,8 +133,13 @@ def main() -> None:
     )
 
     val_ds = VideoEvalDataset(args.val_dir, split="val") if args.val_dir else None
+    extra_val_ds = VideoEvalDataset(args.extra_val_dir, split="val") if args.extra_val_dir else None
     model = build_litest_k(cfg.model)
-    evaluator = STVSREvaluator(cfg.model, cfg.eval, device=device) if val_ds is not None else None
+    evaluator = (
+        STVSREvaluator(cfg.model, cfg.eval, device=device)
+        if (val_ds is not None or extra_val_ds is not None)
+        else None
+    )
 
     trainer = STVSRTrainer(
         cfg=cfg,
@@ -150,6 +157,7 @@ def main() -> None:
         prev_stage_rel_dir=prev_stage_rel_dir,
         sampler=sampler,
         prev_stage_local_dir=prev_stage_local_dir,
+        extra_val_dataset=extra_val_ds,
     )
 
     assets_dir = Path(args.assets_dir)
@@ -161,6 +169,9 @@ def main() -> None:
         title=f"LiteST-K ({cfg.train.run_name} - {stage_name})",
     )
     summary["curve_plot"] = str(plot_path)
+    summary_path = assets_dir / f"train_{cfg.train.run_name}_{stage_name}_summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary["summary_json"] = str(summary_path)
     print(json.dumps({k: v for k, v in summary.items() if k != "history"}, indent=2))
 
 

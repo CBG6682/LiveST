@@ -197,7 +197,9 @@ def _collect_branch_grad_norms(model: nn.Module) -> dict[str, float]:
             getattr(dec, "refine_act", None),
         ],
         "decoder_up2": [getattr(dec, "up_conv2", None)],
+        "mid_bic_conv": [getattr(dec, "mid_bic_conv", None)],
         "aux_lr_head": [getattr(model, "aux_lr_head", None)],
+        "aux_enc_head": [getattr(model, "aux_enc_head", None)],
     }
     return {name: _module_grad_norm(mods) for name, mods in groups.items()}
 
@@ -317,6 +319,7 @@ def run_overfit_check(
         patch_size=cfg.model.patch_size,
         dtype=batch_dtype,
         include_gt=True,
+        interp_kv_stride=cfg.model.interp_kv_stride,
     )
     batch = collator(samples).to(device)
     bic_mid = batch.bicubic_3b[batch.l_hr_2b :].float()
@@ -373,12 +376,18 @@ def run_overfit_check(
             skipped_steps += 1
 
         if should_log and grad_norms is not None:
+            loss_aux_enc = float(logs.get("loss_aux_enc", 0.0))
+            loss_edge = float(logs.get("loss_edge", 0.0))
+            loss_fft = float(logs.get("loss_fft", 0.0))
             record = {
                 "step": step,
                 "loss_total": logs["loss_total"],
                 "loss_t": logs["loss_t"],
                 "loss_mid": logs["loss_mid"],
                 "loss_aux_lr": logs["loss_aux_lr"],
+                "loss_aux_enc": loss_aux_enc,
+                "loss_edge": loss_edge,
+                "loss_fft": loss_fft,
                 "res_abs_mean": res_abs_mean,
                 "grad_scale": new_scale,
                 "skipped_steps": skipped_steps,
@@ -388,8 +397,9 @@ def run_overfit_check(
             gnorm_str = " ".join(f"{k}={v:.3e}" for k, v in grad_norms.items())
             print(
                 f"step {step:3d}/{steps} | loss={logs['loss_total']:.5f} "
-                f"(t={logs['loss_t']:.5f}, mid={logs['loss_mid']:.5f}, aux={logs['loss_aux_lr']:.5f}) "
-                f"| res_abs={res_abs_mean:.5f} | scale={new_scale:.0f} skip={skipped_steps} "
+                f"(t={logs['loss_t']:.5f}, mid={logs['loss_mid']:.5f}, aux={logs['loss_aux_lr']:.5f}, "
+                f"enc={loss_aux_enc:.5f}, edge={loss_edge:.5f}, fft={loss_fft:.5f}) "
+                f"| res_abs={res_abs_mean:.5f} | scale={new_scale:.2g} skip={skipped_steps} "
                 f"| {gnorm_str}"
             )
 

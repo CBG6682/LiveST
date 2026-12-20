@@ -77,6 +77,14 @@ class VarlenSTVSRBatch:
     coords_kv: Tensor | None = None
     kv_frame_id: Tensor | None = None
 
+    # Endpoint frame IDs, token counts, decoder midpoint grid, and HR temporal conditioning.
+    tr_frame_id: Tensor | None = None
+    l_tr_2b: int = 0
+    l_dec_2b: int = 0
+    cu_dec_mid: Tensor | None = None
+    hw_dec_mid: Tensor | None = None
+    t_per_tok_hr: Tensor | None = None
+
     def to(self, device: torch.device | str, non_blocking: bool = False) -> VarlenSTVSRBatch:
         """Move all tensor fields in the batch to `device`."""
         kwargs: dict[str, Any] = {}
@@ -197,15 +205,19 @@ class VarlenSTVSRCollator:
         dtype: torch.dtype = torch.float16,
         pad_mode: Literal["zero", "replicate"] = "zero",
         include_gt: bool = True,
+        interp_kv_stride: int = 1,
     ) -> None:
         if track not in ("A", "B"):
             raise ValueError(f"track must be 'A' or 'B', got {track!r}.")
+        if interp_kv_stride not in (1, 2):
+            raise ValueError(f"interp_kv_stride must be 1 or 2, got {interp_kv_stride!r}.")
         self.track = track
         self.scale = 4 if track == "A" else 2
         self.patch_size = int(patch_size)
         self.dtype = dtype
         self.pad_mode = pad_mode
         self.include_gt = bool(include_gt)
+        self.interp_kv_stride = int(interp_kv_stride)
 
     def __call__(self, samples: Sequence[dict[str, Any]]) -> VarlenSTVSRBatch:
         if images_to_varlen_patches is None:
@@ -329,7 +341,13 @@ class VarlenSTVSRCollator:
         ]
         batch_id_tr_mid = torch.cat(batch_id_chunks, dim=0)
 
-        # Precomputed 2D RoPE coordinates and KV frame IDs (row-major, zero-sync CPU tensors).
+        # Precomputed 2D RoPE coordinates and frame IDs (row-major, zero-sync CPU tensors).
+        tr_frame_id = torch.cat(
+            [torch.full((tr_lens_2b[i],), i % 2, dtype=torch.int64) for i in range(num_2b)],
+            dim=0,
+        ).contiguous()
+        l_tr_2b = int(sum(tr_lens_2b))
+
         coords_tr = torch.cat(
             [_build_grid_coords_2d(ht, wt, scale=1.0) for ht, wt in hw_tr_list], dim=0
         ).contiguous()
@@ -342,27 +360,44 @@ class VarlenSTVSRCollator:
         ).contiguous()
         coords_kv_chunks: list[Tensor] = []
         kv_frame_id_chunks: list[Tensor] = []
+        kv_lens_2b: list[int] = []
+        coord_scale = 1.0 if self.interp_kv_stride == 1 else 2.0
         for i in range(num_2b):
-            hk = (hw_tr_list[i][0] + 1) // 2
-            wk = (hw_tr_list[i][1] + 1) // 2
-            # Scale 2.0 aligns KV token coordinates with the center of stride-2 kernel (k=3, pad=1).
-            coords_kv_chunks.append(_build_grid_coords_2d(hk, wk, scale=2.0))
+            ht_i, wt_i = hw_tr_list[i]
+            if self.interp_kv_stride == 1:
+                hk, wk = ht_i, wt_i
+            else:
+                hk = (ht_i + 1) // 2
+                wk = (wt_i + 1) // 2
+            # Scale 2.0 aligns stride-2 KV coordinates with kernel centers (k=3, pad=1).
+            coords_kv_chunks.append(_build_grid_coords_2d(hk, wk, scale=coord_scale))
             kv_frame_id_chunks.append(torch.full((hk * wk,), i % 2, dtype=torch.int64))
+            kv_lens_2b.append(hk * wk)
         coords_kv = torch.cat(coords_kv_chunks, dim=0).contiguous()
         kv_frame_id = torch.cat(kv_frame_id_chunks, dim=0).contiguous()
 
+        # HR per-token temporal conditioning and decoder mixer midpoint metadata.
+        t_hr_chunks = [
+            torch.full((hr_lens_mid[i], 1), t_list[i], dtype=self.dtype) for i in range(num_b)
+        ]
+        t_per_tok_hr = torch.cat(t_hr_chunks, dim=0)
+
         # Attention max sequence lengths (zero-sync Python ints).
         max_seqlen_tr = max(tr_lens_2b)
-        kv_pair_lens = [
-            2 * ((hw_tr_list[2 * i][0] + 1) // 2) * ((hw_tr_list[2 * i][1] + 1) // 2)
-            for i in range(num_b)
-        ]
+        kv_pair_lens = [kv_lens_2b[2 * i] + kv_lens_2b[2 * i + 1] for i in range(num_b)]
         max_seqlen_kv = max(kv_pair_lens)
         if self.track == "A":
             # Track A upsamples trunk x2 before decoder mixer.
-            max_seqlen_dec_mid = max(4 * length for length in tr_lens_mid)
+            l_dec_2b = 4 * l_tr_2b
+            dec_mid_lens = [4 * length for length in tr_lens_mid]
+            hw_dec_mid = (hw_mid_tr * 2).contiguous()
+            cu_dec_mid = _cu_from_lengths(dec_mid_lens)
+            max_seqlen_dec_mid = max(dec_mid_lens)
         else:
             # Track B fuses at stem grid (90x160 for 720p).
+            l_dec_2b = int(sum(lr_lens_2b))
+            hw_dec_mid = hw_mid_lr.clone().contiguous()
+            cu_dec_mid = _cu_from_lengths(lr_lens_mid)
             max_seqlen_dec_mid = max(lr_lens_mid)
 
         # Optional ground-truth patch tensors.
@@ -422,6 +457,12 @@ class VarlenSTVSRCollator:
             coords_mid_tr=coords_mid_tr,
             coords_kv=coords_kv,
             kv_frame_id=kv_frame_id,
+            tr_frame_id=tr_frame_id,
+            l_tr_2b=l_tr_2b,
+            l_dec_2b=l_dec_2b,
+            cu_dec_mid=cu_dec_mid,
+            hw_dec_mid=hw_dec_mid,
+            t_per_tok_hr=t_per_tok_hr,
         )
 
 

@@ -60,6 +60,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-root", type=str, default=None, help="Override output root directory.")
     parser.add_argument("--temp-dir", type=str, default=None, help="Override temporary download directory.")
     parser.add_argument("--pull-hf", action="store_true", help="Pull existing preprocessed datasets from HF Hub.")
+    parser.add_argument(
+        "--pull-only",
+        action="store_true",
+        help="Only use local or HF-pulled datasets; fail instead of preprocessing if missing.",
+    )
     parser.add_argument("--upload-hf", action="store_true", help="Upload processed datasets to HF Hub.")
     parser.add_argument("--skip-existing", action="store_true", help="Skip datasets that already have manifest.json.")
     return parser.parse_args()
@@ -87,15 +92,21 @@ def _should_skip_dataset(
     hf: HFStorageManager,
     skip_existing: bool,
     pull_hf: bool,
+    pull_only: bool = False,
 ) -> bool:
     if (dest / "manifest.json").is_file():
-        if skip_existing:
+        if skip_existing or pull_only:
             print(f"[skip] {dest} already preprocessed.")
             return True
         return False
     if pull_hf and _maybe_pull_hf(hf, dest, dataset_name):
         print(f"[skip] Pulled {dataset_name} from HF Hub.")
         return True
+    if pull_only:
+        raise RuntimeError(
+            f"Dataset '{dataset_name}' is missing locally at {dest} and could not be pulled from HF Hub. "
+            "Run preprocessing in probe.ipynb with --upload-hf first."
+        )
     return False
 
 
@@ -139,7 +150,7 @@ def main() -> None:
 
     if run_all or "vimeo_medium" in selected:
         dest = out_root / "vimeo_medium"
-        if not _should_skip_dataset(dest, "vimeo_medium", hf, args.skip_existing, args.pull_hf):
+        if not _should_skip_dataset(dest, "vimeo_medium", hf, args.skip_existing, args.pull_hf, pull_only=args.pull_only):
             print("[run] Preprocessing bijinc/vimeo-90k-medium...")
             summaries["vimeo_medium"] = preprocess_vimeo_medium(
                 out_dir=str(dest),
@@ -157,7 +168,7 @@ def main() -> None:
 
     if run_all or "vimeo1080p" in selected:
         dest = out_root / "vimeo1080p"
-        if not _should_skip_dataset(dest, "vimeo1080p", hf, args.skip_existing, args.pull_hf):
+        if not _should_skip_dataset(dest, "vimeo1080p", hf, args.skip_existing, args.pull_hf, pull_only=args.pull_only):
             print("[run] Preprocessing danjacobellis/vimeo1080p...")
             summaries["vimeo1080p"] = preprocess_vimeo1080p(
                 out_dir=str(dest),
@@ -168,6 +179,7 @@ def main() -> None:
                 max_val_shards=data_cfg.stage2_max_val_shards,
                 strides=data_cfg.stage2_strides,
                 target_hw=data_cfg.stage2_target_hw,
+                max_triplets_per_video=data_cfg.stage2_max_triplets_per_video,
                 repo_id=data_cfg.stage2_dataset,
                 token=token,
             )
@@ -176,7 +188,7 @@ def main() -> None:
 
     if run_all or "vid4" in selected:
         dest = out_root / "vid4"
-        if not _should_skip_dataset(dest, "vid4", hf, args.skip_existing, args.pull_hf):
+        if not _should_skip_dataset(dest, "vid4", hf, args.skip_existing, args.pull_hf, pull_only=args.pull_only):
             print("[run] Preprocessing Vid4...")
             summaries["vid4"] = preprocess_vid4(
                 out_dir=str(dest),
@@ -192,7 +204,7 @@ def main() -> None:
 
     if run_all or "vimeo_test_full" in selected:
         dest = out_root / "vimeo_test_full"
-        if not _should_skip_dataset(dest, "vimeo_test_full", hf, args.skip_existing, args.pull_hf):
+        if not _should_skip_dataset(dest, "vimeo_test_full", hf, args.skip_existing, args.pull_hf, pull_only=args.pull_only):
             print("[run] Preprocessing paschalc24/vimeo-90k-test-full...")
             summaries["vimeo_test_full"] = preprocess_vimeo_test_full(
                 out_dir=str(dest),
@@ -211,7 +223,7 @@ def main() -> None:
     ):
         if (run_all or opt_name in selected) and opt_path:
             dest = out_root / opt_name
-            if _should_skip_dataset(dest, opt_name, hf, args.skip_existing, args.pull_hf):
+            if _should_skip_dataset(dest, opt_name, hf, args.skip_existing, args.pull_hf, pull_only=args.pull_only):
                 continue
             print(f"[run] Preprocessing optional local video folder: {opt_name} ({opt_path})")
             summaries[opt_name] = preprocess_video_folder(

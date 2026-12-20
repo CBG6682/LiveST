@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -86,6 +87,149 @@ class VarlenTemporalConsistencyLoss(nn.Module):
         return 0.5 * (loss_fwd + loss_bwd)
 
 
+def _unpack_varlen_patches_fp32(
+    tokens: Tensor,
+    cu_seqlens: Tensor,
+    hw_grid: Tensor,
+    patch_size: int = 4,
+) -> list[Tensor]:
+    """Unpack variable-length `[L, p*p*3]` tokens into FP32 `[3, H_i, W_i]` images."""
+    if patch_size < 1:
+        raise ValueError(f"patch_size must be >= 1, got {patch_size}.")
+    p = int(patch_size)
+    expected_dim = p * p * 3
+    if tokens.ndim != 2 or tokens.shape[1] != expected_dim:
+        raise ValueError(
+            f"Expected tokens shape (L, {expected_dim}), got {tuple(tokens.shape)}."
+        )
+
+    tokens_fp32 = tokens.float()
+    cu_cpu = cu_seqlens.detach().cpu().tolist()
+    hw_cpu = hw_grid.detach().cpu().tolist()
+
+    images: list[Tensor] = []
+    for idx, (h_raw, w_raw) in enumerate(hw_cpu):
+        start, end = int(cu_cpu[idx]), int(cu_cpu[idx + 1])
+        h_p, w_p = int(h_raw), int(w_raw)
+        if end <= start or h_p <= 0 or w_p <= 0:
+            continue
+        seg = tokens_fp32[start:end]
+        img = (
+            seg.view(h_p, w_p, p, p, 3)
+            .permute(4, 0, 2, 1, 3)
+            .contiguous()
+            .view(3, h_p * p, w_p * p)
+        )
+        images.append(img)
+    return images
+
+
+class VarlenMultiScaleEdgeLoss(nn.Module):
+    """Multi-scale FP32 Charbonnier gradient loss on unpacked variable-length images."""
+
+    def __init__(self, eps: float = 1e-3, scales: int = 2) -> None:
+        super().__init__()
+        if scales < 1:
+            raise ValueError(f"scales must be >= 1, got {scales}.")
+        self.eps = float(eps)
+        self.scales = int(scales)
+
+    def forward(
+        self,
+        pred: Tensor,
+        target: Tensor,
+        cu_seqlens: Tensor,
+        hw_grid: Tensor,
+        patch_size: int = 4,
+    ) -> Tensor:
+        """Compute batch mean of per-sample multi-scale edge Charbonnier loss.
+
+        Shape:
+            pred, target: [L, p*p*3] (fp16/fp32)
+            cu_seqlens: [B+1] (int32/int64)
+            hw_grid: [B, 2] (int32/int64)
+            returns: scalar () (fp32)
+        """
+        pred_imgs = _unpack_varlen_patches_fp32(pred, cu_seqlens, hw_grid, patch_size=patch_size)
+        tgt_imgs = _unpack_varlen_patches_fp32(target, cu_seqlens, hw_grid, patch_size=patch_size)
+        if not pred_imgs:
+            return pred.float().sum() * 0.0
+
+        eps2 = self.eps * self.eps
+        sample_losses: list[Tensor] = []
+        for cur_p, cur_t in zip(pred_imgs, tgt_imgs):
+            acc = cur_p.new_zeros(())
+            valid_scales = 0
+            for scale_idx in range(self.scales):
+                if scale_idx > 0:
+                    if cur_p.shape[-2] < 2 or cur_p.shape[-1] < 2:
+                        break
+                    cur_p = F.avg_pool2d(cur_p.unsqueeze(0), kernel_size=2, stride=2).squeeze(0)
+                    cur_t = F.avg_pool2d(cur_t.unsqueeze(0), kernel_size=2, stride=2).squeeze(0)
+
+                dir_losses: list[Tensor] = []
+                if cur_p.shape[-1] > 1:
+                    dx_diff = (cur_p[:, :, 1:] - cur_p[:, :, :-1]) - (
+                        cur_t[:, :, 1:] - cur_t[:, :, :-1]
+                    )
+                    dir_losses.append(torch.sqrt(dx_diff * dx_diff + eps2).mean())
+                if cur_p.shape[-2] > 1:
+                    dy_diff = (cur_p[:, 1:, :] - cur_p[:, :-1, :]) - (
+                        cur_t[:, 1:, :] - cur_t[:, :-1, :]
+                    )
+                    dir_losses.append(torch.sqrt(dy_diff * dy_diff + eps2).mean())
+                if dir_losses:
+                    acc = acc + sum(dir_losses) / float(len(dir_losses))
+                    valid_scales += 1
+
+            if valid_scales > 0:
+                sample_losses.append(acc / float(valid_scales))
+
+        if not sample_losses:
+            return pred.float().sum() * 0.0
+        return torch.stack(sample_losses).mean()
+
+
+class VarlenFFTLoss(nn.Module):
+    """FP32 2D orthonormal FFT Charbonnier loss on unpacked variable-length images."""
+
+    def __init__(self, eps: float = 1e-3) -> None:
+        super().__init__()
+        self.eps = float(eps)
+
+    def forward(
+        self,
+        pred: Tensor,
+        target: Tensor,
+        cu_seqlens: Tensor,
+        hw_grid: Tensor,
+        patch_size: int = 4,
+    ) -> Tensor:
+        """Compute batch mean of per-sample complex-spectrum Charbonnier loss.
+
+        Shape:
+            pred, target: [L, p*p*3] (fp16/fp32)
+            cu_seqlens: [B+1] (int32/int64)
+            hw_grid: [B, 2] (int32/int64)
+            returns: scalar () (fp32)
+        """
+        pred_imgs = _unpack_varlen_patches_fp32(pred, cu_seqlens, hw_grid, patch_size=patch_size)
+        tgt_imgs = _unpack_varlen_patches_fp32(target, cu_seqlens, hw_grid, patch_size=patch_size)
+        if not pred_imgs:
+            return pred.float().sum() * 0.0
+
+        eps2 = self.eps * self.eps
+        sample_losses: list[Tensor] = []
+        for p_img, t_img in zip(pred_imgs, tgt_imgs):
+            fft_p = torch.fft.rfft2(p_img.float(), norm="ortho")
+            fft_t = torch.fft.rfft2(t_img.float(), norm="ortho")
+            diff = fft_p - fft_t
+            sample_losses.append(
+                torch.sqrt(diff.real * diff.real + diff.imag * diff.imag + eps2).mean()
+            )
+        return torch.stack(sample_losses).mean()
+
+
 class LiteSTKLoss(nn.Module):
     """Fixed-weight composite FP32 loss for Stage 1 and Stage 2 LiteST-K training."""
 
@@ -95,10 +239,15 @@ class LiteSTKLoss(nn.Module):
         self.w_t1 = float(train_cfg.w_t1)
         self.w_mid = float(train_cfg.w_mid)
         self.w_aux_lr = float(train_cfg.w_aux_lr)
+        self.w_aux_enc = float(getattr(train_cfg, "w_aux_enc", 0.0))
         self.w_temp = float(train_cfg.w_temp)
+        self.w_edge = float(getattr(train_cfg, "w_edge", 0.0))
+        self.w_fft = float(getattr(train_cfg, "w_fft", 0.0))
 
         self.charb = VarlenCharbonnierLoss(eps=train_cfg.charb_eps)
         self.temp_loss = VarlenTemporalConsistencyLoss(eps=train_cfg.charb_eps)
+        self.edge_loss = VarlenMultiScaleEdgeLoss(eps=train_cfg.charb_eps, scales=2)
+        self.fft_loss = VarlenFFTLoss(eps=train_cfg.charb_eps)
 
     def forward(
         self,
@@ -109,6 +258,7 @@ class LiteSTKLoss(nn.Module):
         """Compute total weighted loss and scalar logging dictionary.
 
         Stage 1 omits temporal consistency; Stage 2 enables `w_temp * loss_temp`.
+        Optional `aux_lr_enc`, multi-scale edge, and FFT terms are computed in FP32.
         Returns `(total_loss_fp32, logs)`.
         """
         cu_hr_b = outputs.cu_hr_b
@@ -130,6 +280,13 @@ class LiteSTKLoss(nn.Module):
         else:
             loss_aux_lr = zero
 
+        aux_lr_enc = getattr(outputs, "aux_lr_enc", None)
+        if aux_lr_enc is not None and self.w_aux_enc > 0.0:
+            loss_aux_enc = self.charb(aux_lr_enc, batch.x_lr, batch.cu_lr)
+            total = total + self.w_aux_enc * loss_aux_enc
+        else:
+            loss_aux_enc = zero
+
         if stage >= 2 and self.w_temp > 0.0:
             loss_temp = self.temp_loss(
                 outputs.pred_t,
@@ -144,12 +301,28 @@ class LiteSTKLoss(nn.Module):
         else:
             loss_temp = zero
 
+        hw_hr_b = getattr(batch, "hw_hr_b", None)
+        if hw_hr_b is not None and self.w_edge > 0.0:
+            loss_edge = self.edge_loss(outputs.pred_mid, batch.gt_mid, cu_hr_b, hw_hr_b)
+            total = total + self.w_edge * loss_edge
+        else:
+            loss_edge = zero
+
+        if hw_hr_b is not None and self.w_fft > 0.0:
+            loss_fft = self.fft_loss(outputs.pred_mid, batch.gt_mid, cu_hr_b, hw_hr_b)
+            total = total + self.w_fft * loss_fft
+        else:
+            loss_fft = zero
+
         logs = {
             "loss_total": float(total.detach().item()),
             "loss_t": float(loss_t.detach().item()),
             "loss_t1": float(loss_t1.detach().item()),
             "loss_mid": float(loss_mid.detach().item()),
             "loss_aux_lr": float(loss_aux_lr.detach().item()),
+            "loss_aux_enc": float(loss_aux_enc.detach().item()),
             "loss_temp": float(loss_temp.detach().item()),
+            "loss_edge": float(loss_edge.detach().item()),
+            "loss_fft": float(loss_fft.detach().item()),
         }
         return total, logs

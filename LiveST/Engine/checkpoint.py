@@ -114,6 +114,7 @@ class CheckpointManager:
         epoch: int = 0,
         best_metric: float = -float("inf"),
         sampler_state: dict[str, Any] | None = None,
+        history: list[dict[str, float]] | None = None,
         extra: dict[str, Any] | None = None,
         sync_hf: bool = False,
         resume_flag: bool = True,
@@ -144,6 +145,8 @@ class CheckpointManager:
             trainer_state["sampler"] = sampler_state
         if ema is not None:
             trainer_state["ema_num_updates"] = int(ema.num_updates)
+        if history is not None:
+            trainer_state["history"] = history
         if extra:
             trainer_state["extra"] = extra
 
@@ -184,7 +187,7 @@ class CheckpointManager:
     ) -> dict[str, Any]:
         """Load checkpoint from local disk or HuggingFace Hub following `resume` semantics.
 
-        Returns a dict containing `loaded` (bool), `step`, `epoch`, `best_metric`, and `sampler`.
+        Returns a dict containing `loaded` (bool), `step`, `epoch`, `best_metric`, `sampler`, and `history`.
         """
         result: dict[str, Any] = {
             "loaded": False,
@@ -193,6 +196,7 @@ class CheckpointManager:
             "epoch": 0,
             "best_metric": -float("inf"),
             "sampler": None,
+            "history": None,
         }
         if not resume:
             return result
@@ -242,13 +246,19 @@ class CheckpointManager:
         if not model_path.is_file():
             return result
 
-        model_sd = load_file(str(model_path), device="cpu")
-        model.load_state_dict(model_sd, strict=True)
-
         ema_path = ckpt_dir / "ema.safetensors"
-        if ema is not None and ema_path.is_file():
+        if is_prev_stage and ema_path.is_file():
+            # Warm-start from EMA weights to match the checkpoint selected on EMA.
             ema_sd = load_file(str(ema_path), device="cpu")
-            ema.load_state_dict(ema_sd)
+            model.load_state_dict(ema_sd, strict=True)
+            if ema is not None:
+                ema.load_state_dict(ema_sd)
+        else:
+            model_sd = load_file(str(model_path), device="cpu")
+            model.load_state_dict(model_sd, strict=True)
+            if ema is not None and ema_path.is_file():
+                ema_sd = load_file(str(ema_path), device="cpu")
+                ema.load_state_dict(ema_sd)
 
         effective_restore_optimizer = restore_optimizer and not is_prev_stage
 
@@ -259,6 +269,7 @@ class CheckpointManager:
             result["epoch"] = int(state.get("epoch", 0))
             result["best_metric"] = float(state.get("best_metric", -float("inf")))
             result["sampler"] = state.get("sampler")
+            result["history"] = None if is_prev_stage else state.get("history")
 
             if effective_restore_optimizer:
                 if optimizer is not None and "optimizer" in state:
@@ -270,12 +281,12 @@ class CheckpointManager:
                 if ema is not None:
                     ema.num_updates = int(state.get("ema_num_updates", 0))
             elif ema is not None and is_prev_stage:
-                ema.num_updates = 0
+                ema.num_updates = int(state.get("ema_num_updates", 1000))
 
             if restore_rng:
                 restore_rng_state(state.get("rng_state"))
         elif ema is not None and is_prev_stage:
-            ema.num_updates = 0
+            ema.num_updates = 1000
 
         result["loaded"] = True
         result["source"] = str(ckpt_dir)

@@ -177,6 +177,7 @@ class VarlenSharedDecoder(nn.Module):
         mixer_hi_res: bool = False,
         track_a_upsample: Literal["r2_x2", "r4"] = "r2_x2",
         in_patch_channels: int = 48,
+        use_gated_mid_bicubic: bool = True,
     ) -> None:
         super().__init__()
         if track not in ("A", "B"):
@@ -204,6 +205,7 @@ class VarlenSharedDecoder(nn.Module):
         self.mixer_hi_res = bool(mixer_hi_res)
         self.track_a_upsample = track_a_upsample
         self.in_patch_channels = int(in_patch_channels)
+        self.use_gated_mid_bicubic = bool(use_gated_mid_bicubic)
         self.scan_cache = VisionScanCache()
         self._infer_scan_cache = VisionScanCache()
 
@@ -262,6 +264,28 @@ class VarlenSharedDecoder(nn.Module):
             )
             self.ps2 = VarlenPixelShuffle(upscale_factor=2)
 
+        self.mid_bic_conv: VarlenConv2d | None = None
+        self.mid_bic_ps: VarlenPixelShuffle | None = None
+        if self.use_gated_mid_bicubic:
+            if self.track == "A" and self.track_a_upsample == "r4":
+                self.mid_bic_conv = VarlenConv2d(
+                    self.c_t,
+                    16 * 32,
+                    kernel_size=3,
+                    stride=1,
+                    dtype=torch.float32,
+                )
+                self.mid_bic_ps = VarlenPixelShuffle(upscale_factor=4)
+            else:
+                self.mid_bic_conv = VarlenConv2d(
+                    self.c0,
+                    4 * 32,
+                    kernel_size=3,
+                    stride=1,
+                    dtype=torch.float32,
+                )
+                self.mid_bic_ps = VarlenPixelShuffle(upscale_factor=2)
+
         self.res_scale = nn.Parameter(
             torch.full((self.in_patch_channels,), 0.1, dtype=torch.float32)
         )
@@ -292,6 +316,10 @@ class VarlenSharedDecoder(nn.Module):
                 m.mixer.reset_parameters()
         nn.init.ones_(self.norm_out.weight)
         nn.init.constant_(self.res_scale, 0.1)
+        if self.mid_bic_conv is not None:
+            nn.init.zeros_(self.mid_bic_conv.weight)
+            if getattr(self.mid_bic_conv, "bias", None) is not None:
+                nn.init.zeros_(self.mid_bic_conv.bias)
 
     def _fuse_skip(self, feat: Tensor, skip: Tensor | None) -> Tensor:
         if not self.use_skip or skip is None:
@@ -314,7 +342,13 @@ class VarlenSharedDecoder(nn.Module):
         hw_stem_3b: Tensor | None,
         target_hr_hw: Tensor,
         max_seqlen_mixer: int | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+        l_tr_2b: int | None = None,
+        l_dec_2b: int | None = None,
+        cu_dec_mid: Tensor | None = None,
+        hw_dec_mid: Tensor | None = None,
+        target_hr_hw_mid: Tensor | None = None,
+        return_mid_gate: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor, Tensor | None]:
         """Decode packed 3B trunk features to residual HR patches.
 
         Shape:
@@ -323,18 +357,49 @@ class VarlenSharedDecoder(nn.Module):
             s_stem_3b: [L_stem_3b, C0] (fp16/fp32) | None
             cu_stem_3b: [3B+1] (int32) | None, hw_stem_3b: [3B, 2] (int32) | None
             target_hr_hw: [3B, 2] (int32)
-            returns: (pred_res_3b: [L_hr_3b, 48], cu_hr_3b: [3B+1], hw_hr_3b: [3B, 2])
+            cu_dec_mid: [B+1] (int32) | None, hw_dec_mid: [B, 2] (int32) | None
+            target_hr_hw_mid: [B, 2] (int32) | None
+            returns:
+                return_mid_gate=False: (pred_res_3b: [L_hr_3b, 48], cu_hr_3b: [3B+1], hw_hr_3b: [3B, 2])
+                return_mid_gate=True: (..., mid_bic_logits: [L_hr_mid, 32] (fp32) | None)
         """
         if f_3b.shape[0] == 0:
             empty_out = f_3b.new_empty((0, self.in_patch_channels))
+            if return_mid_gate:
+                empty_gate = (
+                    f_3b.new_empty((0, 32), dtype=torch.float32)
+                    if self.use_gated_mid_bicubic
+                    else None
+                )
+                return empty_out, cu_3b, target_hr_hw, empty_gate
             return empty_out, cu_3b, target_hr_hw
+
+        num_b = (cu_3b.numel() - 1) // 3
+        tgt_hr_mid = (
+            target_hr_hw_mid if target_hr_hw_mid is not None else target_hr_hw[2 * num_b :]
+        )
+        mid_bic_logits: Tensor | None = None
 
         if self.track == "A" and self.track_a_upsample == "r4":
             x = self._fuse_skip(f_3b, s_stem_3b)
             x = self.norm_out(x)
+            if (
+                self.mid_bic_conv is not None
+                and self.mid_bic_ps is not None
+                and l_tr_2b is not None
+            ):
+                cu_m = (cu_3b[2 * num_b :] - l_tr_2b).contiguous()
+                hw_m = hw_3b[2 * num_b :].contiguous()
+                g_x, cu_g, hw_g = self.mid_bic_conv(x[l_tr_2b:], cu_m, hw_m)
+                mid_bic_logits, _, _ = self.mid_bic_ps(
+                    g_x, cu_g, hw_g, target_hw=tgt_hr_mid
+                )
+                mid_bic_logits = mid_bic_logits.float()
             x, cu_x, hw_x = self.up_conv1(x, cu_3b, hw_3b)
             pred_res, cu_hr, hw_hr = self.ps1(x, cu_x, hw_x, target_hw=target_hr_hw)
             pred_res = pred_res * self.res_scale.to(pred_res.dtype)
+            if return_mid_gate:
+                return pred_res.to(f_3b.dtype), cu_hr, hw_hr, mid_bic_logits
             return pred_res.to(f_3b.dtype), cu_hr, hw_hr
 
         if self.track == "A":
@@ -367,9 +432,31 @@ class VarlenSharedDecoder(nn.Module):
         x_ref, cu_mid, hw_mid = self.refine(x, cu_mid, hw_mid)
         x = x + self.refine_act(x_ref.to(f_3b.dtype))
         x = self.norm_out(x)
+        if (
+            self.mid_bic_conv is not None
+            and self.mid_bic_ps is not None
+            and l_dec_2b is not None
+        ):
+            cu_m = (
+                cu_dec_mid
+                if cu_dec_mid is not None
+                else (cu_mid[2 * num_b :] - l_dec_2b).contiguous()
+            )
+            hw_m = (
+                hw_dec_mid
+                if hw_dec_mid is not None
+                else hw_mid[2 * num_b :].contiguous()
+            )
+            g_x, cu_g, hw_g = self.mid_bic_conv(x[l_dec_2b:], cu_m, hw_m)
+            mid_bic_logits, _, _ = self.mid_bic_ps(
+                g_x, cu_g, hw_g, target_hw=tgt_hr_mid
+            )
+            mid_bic_logits = mid_bic_logits.float()
         x, cu_mid, hw_mid = self.up_conv2(x, cu_mid, hw_mid)
         pred_res, cu_hr, hw_hr = self.ps2(x, cu_mid, hw_mid, target_hw=target_hr_hw)
         pred_res = pred_res * self.res_scale.to(pred_res.dtype)
+        if return_mid_gate:
+            return pred_res.to(f_3b.dtype), cu_hr, hw_hr, mid_bic_logits
         return pred_res.to(f_3b.dtype), cu_hr, hw_hr
 
 
@@ -381,6 +468,8 @@ class AuxLRHead(nn.Module):
         c_t: int,
         track: Literal["A", "B"],
         in_patch_channels: int = 48,
+        init_scale: float = 0.01,
+        res_scale_init: float = 0.1,
     ) -> None:
         super().__init__()
         if track not in ("A", "B"):
@@ -388,6 +477,8 @@ class AuxLRHead(nn.Module):
         self.c_t = int(c_t)
         self.track = track
         self.in_patch_channels = int(in_patch_channels)
+        self.init_scale = float(init_scale)
+        self.res_scale_init = float(res_scale_init)
 
         if self.track == "B":
             self.up_conv = VarlenConv2d(
@@ -412,7 +503,7 @@ class AuxLRHead(nn.Module):
 
         self.norm_out = VarlenRMSNorm(self.c_t)
         self.res_scale = nn.Parameter(
-            torch.full((self.in_patch_channels,), 0.1, dtype=torch.float32)
+            torch.full((self.in_patch_channels,), self.res_scale_init, dtype=torch.float32)
         )
         self.reset_parameters()
 
@@ -422,14 +513,14 @@ class AuxLRHead(nn.Module):
             icnr_init_(
                 self.up_conv,
                 upscale_factor=2,
-                initializer=_make_fan_in_kaiming_init(0.01),
+                initializer=_make_fan_in_kaiming_init(self.init_scale),
             )
         elif self.conv is not None:
-            init_fn = _make_fan_in_kaiming_init(0.01)
+            init_fn = _make_fan_in_kaiming_init(self.init_scale)
             with torch.no_grad():
                 init_fn(self.conv.weight)
         nn.init.ones_(self.norm_out.weight)
-        nn.init.constant_(self.res_scale, 0.1)
+        nn.init.constant_(self.res_scale, self.res_scale_init)
 
     def forward(
         self,

@@ -12,7 +12,7 @@ from varlen_convolution import VarlenConv2d
 from varlen_transformer import RoPE2D, VarlenCrossAttention1D
 from varlen_transformer.ops import varlen_cross_gqa_attention, varlen_vision_sra_gqa
 
-from LiveST.Modules.norm_mlp import SwiGLUMLP, TimeEmbedding, VarlenRMSNorm
+from LiveST.Modules.norm_mlp import SwiGLUMLP, TimeEmbedding, VarlenPEG, VarlenRMSNorm
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -125,24 +125,33 @@ class VarlenTemporalInterpolator(nn.Module):
         enable_t_embed: bool = False,
         use_rope_2d: bool = True,
         use_frame_embed: bool = True,
+        kv_stride: int = 1,
+        use_q_peg: bool = True,
     ) -> None:
         super().__init__()
         if depth <= 0:
             raise ValueError(f"depth must be positive, got {depth}.")
+        if kv_stride not in (1, 2):
+            raise ValueError(f"kv_stride must be 1 or 2, got {kv_stride}.")
         self.dim = int(dim)
         self.depth = int(depth)
         self.enable_t_embed = bool(enable_t_embed)
         self.use_rope_2d = bool(use_rope_2d)
         self.use_frame_embed = bool(use_frame_embed)
+        self.kv_stride = int(kv_stride)
+        self.use_q_peg = bool(use_q_peg)
 
         self.q_fuse = nn.Linear(2 * self.dim, self.dim, bias=False)
         self.t_embed = TimeEmbedding(self.dim) if self.enable_t_embed else None
+        self.q_peg: VarlenPEG | None = (
+            VarlenPEG(self.dim, kernel_size=3) if self.use_q_peg else None
+        )
         self.rope_2d: RoPE2D | None = RoPE2D(head_dim=64) if self.use_rope_2d else None
         self.frame_emb: nn.Embedding | None = (
             nn.Embedding(2, self.dim) if self.use_frame_embed else None
         )
         self.kv_down = VarlenConv2d(
-            self.dim, self.dim, kernel_size=3, stride=2, dtype=torch.float32
+            self.dim, self.dim, kernel_size=3, stride=self.kv_stride, dtype=torch.float32
         )
         self.blocks = nn.ModuleList(
             [
@@ -178,6 +187,7 @@ class VarlenTemporalInterpolator(nn.Module):
         coords_q: Tensor | None = None,
         coords_kv: Tensor | None = None,
         kv_frame_id: Tensor | None = None,
+        hw_mid_tr: Tensor | None = None,
     ) -> Tensor:
         """Interpolate midpoint trunk features from interleaved [t, t+1] endpoints.
 
@@ -192,6 +202,7 @@ class VarlenTemporalInterpolator(nn.Module):
             coords_q: [L_mid, 2] (fp32) | None
             coords_kv: [L_kv, 2] (fp32) | None
             kv_frame_id: [L_kv] (int64) | None
+            hw_mid_tr: [B, 2] (int32) | None
             returns: f_mid: [L_mid, C_t] (same dtype as f_all)
         """
         l_mid = idx_tr_t.shape[0]
@@ -206,6 +217,9 @@ class VarlenTemporalInterpolator(nn.Module):
         if self.t_embed is not None and t_vals is not None and batch_id_tr_mid is not None:
             t_emb = self.t_embed(t_vals).to(q.dtype).index_select(0, batch_id_tr_mid)
             q = q + t_emb
+
+        if self.q_peg is not None and hw_mid_tr is not None:
+            q = self.q_peg(q, cu_mid_tr, hw_mid_tr)
 
         # Downsample K/V spatially; striding cu_kv by 2 pairs (t, t+1) zero-copy.
         kv_tokens, cu_kv, _ = self.kv_down(f_all, cu_tr, hw_tr)

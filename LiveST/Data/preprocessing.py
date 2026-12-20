@@ -317,7 +317,7 @@ def preprocess_vimeo1080p(
     strides: tuple[int, ...] = (1, 2),
     target_hw: tuple[int, int] = (720, 1280),
     max_val_shards: int = 1,
-    max_triplets_per_video: int = 8,
+    max_triplets_per_video: int = 16,
     soft_budget_ratio: float = 0.92,
     repo_id: str = "danjacobellis/vimeo1080p",
     token: str | None = None,
@@ -479,7 +479,11 @@ def preprocess_vid4(
             frame_files = sorted(
                 p for p in clip_dir.iterdir() if p.is_file() and p.suffix.lower() in _IMAGE_EXTS
             )
-            clip_name = clip_dir.name
+            clip_name = (
+                clip_dir.parent.name
+                if clip_dir.name.lower() in {"gt", "hr", "truth", "original", "frames"}
+                else clip_dir.name
+            )
             for idx in range(skip, len(frame_files) - skip, 2):
                 with Image.open(frame_files[idx - 1]) as i1, Image.open(frame_files[idx]) as i2, Image.open(
                     frame_files[idx + 1]

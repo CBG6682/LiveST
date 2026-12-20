@@ -31,6 +31,7 @@ class LiteSTKOutput:
     aux_lr_mid: Tensor | None
     cu_hr_b: Tensor
     hw_hr_b: Tensor
+    aux_lr_enc: Tensor | None = None
 
 
 def _make_activation(name: str, num_channels: int) -> nn.Module:
@@ -86,6 +87,8 @@ class LiteSTK(nn.Module):
             peg_every_n=cfg.peg_every_n,
             use_attn=cfg.use_trunk_attn,
             use_rope_2d=cfg.use_rope_2d,
+            use_pair_attn=cfg.use_trunk_pair_attn,
+            use_frame_embed=cfg.use_frame_embed,
         )
 
         # --- Cross-Attention Temporal Interpolator (B midpoint frames) ---
@@ -98,6 +101,7 @@ class LiteSTK(nn.Module):
             enable_t_embed=cfg.enable_t_embed,
             use_rope_2d=cfg.use_rope_2d,
             use_frame_embed=cfg.use_frame_embed,
+            kv_stride=cfg.interp_kv_stride,
         )
 
         # --- Shared 3B Decoder ---
@@ -112,6 +116,7 @@ class LiteSTK(nn.Module):
             mixer_hi_res=cfg.decoder_mixer_hi_res,
             track_a_upsample=cfg.track_a_upsample,
             in_patch_channels=cfg.in_patch_channels,
+            use_gated_mid_bicubic=cfg.use_gated_mid_bicubic,
         )
 
         # --- Motion-Aware Gated Midpoint Skip ---
@@ -132,6 +137,19 @@ class LiteSTK(nn.Module):
             else None
         )
 
+        # --- Training-only Auxiliary LR Encoder Reconstruction Head ---
+        self.aux_enc_head: AuxLRHead | None = (
+            AuxLRHead(
+                c_t=cfg.c_t,
+                track=cfg.track,
+                in_patch_channels=cfg.in_patch_channels,
+                init_scale=1.0,
+                res_scale_init=1.0,
+            )
+            if cfg.use_aux_enc_head
+            else None
+        )
+
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -148,6 +166,7 @@ class LiteSTK(nn.Module):
         if isinstance(self.stem_refine, VarlenConv2d):
             self.stem_refine.reset_parameters()
         self.track_entry.reset_parameters()
+        self.trunk.reset_parameters()
 
         # Re-init mid_skip_gate to zero after the nn.Linear loop so sigmoid(0) = 0.5 at step 0.
         if self.mid_skip_gate is not None:
@@ -160,6 +179,8 @@ class LiteSTK(nn.Module):
         self.decoder.reset_parameters()
         if self.aux_lr_head is not None:
             self.aux_lr_head.reset_parameters()
+        if self.aux_enc_head is not None:
+            self.aux_enc_head.reset_parameters()
 
     def forward(self, batch: VarlenSTVSRBatch) -> LiteSTKOutput:
         """Run end-to-end 2-frame STVSR forward pass on a packed varlen batch.
@@ -174,6 +195,7 @@ class LiteSTK(nn.Module):
                 aux_lr_mid: [L_lr_half, 48] (fp16) | None (training only)
                 cu_hr_b: [B+1] (int32)
                 hw_hr_b: [B, 2] (int32)
+                aux_lr_enc: [L_lr, 48] (fp16/fp32) | None (training only)
         """
         # 1. PatchEmbed + Stem refinement on 2B LR frames.
         s_stem, cu_stem, hw_stem = self.patch_embed(batch.x_lr, batch.cu_lr, batch.hw_lr)
@@ -193,6 +215,7 @@ class LiteSTK(nn.Module):
             grid_hw=hw_tr,
             max_seqlen=batch.max_seqlen_tr,
             coords=batch.coords_tr,
+            tr_frame_id=batch.tr_frame_id,
         )
 
         # 4. Cross-attention temporal interpolation for B midpoint frames.
@@ -210,6 +233,7 @@ class LiteSTK(nn.Module):
             coords_q=batch.coords_mid_tr,
             coords_kv=batch.coords_kv,
             kv_frame_id=batch.kv_frame_id,
+            hw_mid_tr=batch.hw_mid_tr,
         )
 
         # 5. Interpolate stem skip features for the B midpoint frames and pack 3B.
@@ -238,7 +262,7 @@ class LiteSTK(nn.Module):
 
         # 6. Shared 3B decoder + residual bicubic addition in 48-channel patch space.
         f_3b = torch.cat([f_all, f_mid], dim=0)
-        res_3b, _, _ = self.decoder(
+        res_3b, _, _, mid_bic_logits = self.decoder(
             f_3b=f_3b,
             cu_3b=batch.cu_3b_tr,
             hw_3b=batch.hw_3b_tr,
@@ -247,14 +271,38 @@ class LiteSTK(nn.Module):
             hw_stem_3b=batch.hw_3b_stem,
             target_hr_hw=batch.target_hr_hw_3b,
             max_seqlen_mixer=batch.max_seqlen_dec_mid,
+            l_tr_2b=batch.l_tr_2b,
+            l_dec_2b=batch.l_dec_2b,
+            cu_dec_mid=batch.cu_dec_mid,
+            hw_dec_mid=batch.hw_dec_mid,
+            target_hr_hw_mid=batch.hw_hr_b,
+            return_mid_gate=True,
         )
-        pred_3b = res_3b.to(batch.bicubic_3b.dtype) + batch.bicubic_3b
 
         # Split [2B endpoints, B midpoints] using precomputed zero-sync indices.
-        pred_2b = pred_3b[: batch.l_hr_2b]
-        pred_mid = pred_3b[batch.l_hr_2b :]
+        bic_2b = batch.bicubic_3b[: batch.l_hr_2b]
+        res_2b = res_3b[: batch.l_hr_2b]
+        res_mid = res_3b[batch.l_hr_2b :]
+        pred_2b = res_2b.to(bic_2b.dtype) + bic_2b
         pred_t = pred_2b.index_select(0, batch.idx_hr_t)
         pred_t1 = pred_2b.index_select(0, batch.idx_hr_t1)
+
+        if mid_bic_logits is not None:
+            bic_t = bic_2b.index_select(0, batch.idx_hr_t)
+            bic_t1 = bic_2b.index_select(0, batch.idx_hr_t1)
+            # Compute sigmoid gating in FP32 over [L_hr_mid, 16, 2] to match (py, px, 3) layout.
+            g_t, g_t1 = torch.sigmoid(mid_bic_logits.float().view(-1, 16, 2)).chunk(2, dim=-1)
+            if self.enable_t_embed and batch.t_per_tok_hr is not None:
+                t_hr = batch.t_per_tok_hr.float().view(-1, 1, 1)
+                g_t = (2.0 * (1.0 - t_hr)) * g_t
+                g_t1 = (2.0 * t_hr) * g_t1
+            pred_mid = (
+                g_t * bic_t.float().view(-1, 16, 3)
+                + g_t1 * bic_t1.float().view(-1, 16, 3)
+            ).reshape(-1, 48) + res_mid.float()
+            pred_mid = pred_mid.to(batch.bicubic_3b.dtype)
+        else:
+            pred_mid = res_mid.to(batch.bicubic_3b.dtype) + batch.bicubic_3b[batch.l_hr_2b :]
 
         # 7. Training-only auxiliary LR midpoint prediction.
         aux_lr_mid: Tensor | None = None
@@ -274,6 +322,16 @@ class LiteSTK(nn.Module):
                 lr_base = 0.5 * (x_lr_t + x_lr_t1)
             aux_lr_mid = aux_res.to(lr_base.dtype) + lr_base
 
+        # 8. Training-only direct auxiliary LR endpoint reconstruction from the encoder.
+        aux_lr_enc: Tensor | None = None
+        if self.training and self.aux_enc_head is not None:
+            aux_lr_enc = self.aux_enc_head(
+                f_mid=f_all,
+                cu_mid=cu_tr,
+                hw_mid=hw_tr,
+                target_lr_hw=batch.hw_lr,
+            )
+
         return LiteSTKOutput(
             pred_t=pred_t,
             pred_t1=pred_t1,
@@ -281,6 +339,7 @@ class LiteSTK(nn.Module):
             aux_lr_mid=aux_lr_mid,
             cu_hr_b=batch.cu_hr_b,
             hw_hr_b=batch.hw_hr_b,
+            aux_lr_enc=aux_lr_enc,
         )
 
 

@@ -42,6 +42,10 @@ class ModelConfig:
     use_rope_2d: bool = True
     use_frame_embed: bool = True
     use_gated_mid_skip: bool = True
+    use_trunk_pair_attn: bool = True
+    interp_kv_stride: int = 1
+    use_gated_mid_bicubic: bool = True
+    use_aux_enc_head: bool = True
 
 
 @dataclass
@@ -63,15 +67,16 @@ class DataConfig:
     stage1_max_shards: int | None = None
     stage2_max_train_shards: int = 10
     stage2_max_val_shards: int = 1
+    stage2_max_triplets_per_video: int = 16
     stage2_strides: tuple[int, ...] = (1, 2)
     stage2_target_hw: tuple[int, int] = (720, 1280)
     val_ratio_vimeo: float = 0.01
     hr_codec: Literal["webp_lossless", "png", "jpeg95", "jpeg98"] = "jpeg95"
     crop_sizes_stage1: list[tuple[int, int]] = field(
-        default_factory=lambda: [(128, 128), (192, 192), (256, 256)]
+        default_factory=lambda: [(192, 192), (256, 256)]
     )
     crop_sizes_stage2: list[tuple[int, int]] = field(
-        default_factory=lambda: [(256, 256), (320, 320), (384, 384)]
+        default_factory=lambda: [(256, 256), (320, 320)]
     )
     num_workers: int = 4
     pin_memory: bool = True
@@ -88,24 +93,32 @@ class TrainConfig:
         default_factory=lambda: ["preprocess", "pretrain", "finetune", "eval", "benchmark"]
     )
     stage1_steps: int = 40000
-    stage2_steps: int = 20000
+    stage2_steps: int = 6000
     token_budget_stage1: int = 8192
-    token_budget_stage2: int = 16384
+    token_budget_stage2: int = 8192
     grad_accum_steps: int = 1
     grad_clip: float = 1.0
     ema_decay: float = 0.999
     lr_stage1: float = 2e-4
-    lr_stage2: float = 1e-4
+    lr_stage2: float = 3.0e-5
     lr_min: float = 1e-6
     warmup_steps: int = 1000
+    warmup_steps_stage2: int = 300
+    scaler_init_scale_stage1: float = 8192.0
+    scaler_init_scale_stage2: float = 2048.0
+    scaler_growth_interval: int = 500
+    scaler_min_scale: float = 1.0
     adam_betas: tuple[float, float] = (0.9, 0.99)
     weight_decay: float = 0.0
     charb_eps: float = 1e-3
-    w_t: float = 1.0
-    w_t1: float = 1.0
-    w_mid: float = 1.0
-    w_aux_lr: float = 0.1
-    w_temp: float = 0.1
+    w_t: float = 0.5
+    w_t1: float = 0.5
+    w_mid: float = 2.0
+    w_aux_lr: float = 0.2
+    w_aux_enc: float = 0.05
+    w_temp: float = 0.05
+    w_edge: float = 0.1
+    w_fft: float = 0.05
     p_random_t: float = 0.0
     log_every_steps: int = 100
     val_every_steps: int = 2000
@@ -234,6 +247,34 @@ def validate_config(cfg: ExperimentConfig) -> None:
         raise ValueError(f"model.stem_kernel ({m.stem_kernel}) must be 3 or 5.")
     if m.peg_every_n <= 0:
         raise ValueError(f"model.peg_every_n ({m.peg_every_n}) must be positive.")
+    if m.interp_kv_stride not in (1, 2):
+        raise ValueError(
+            f"model.interp_kv_stride ({m.interp_kv_stride}) must be 1 or 2."
+        )
+    if cfg.data.stage2_max_triplets_per_video < 1:
+        raise ValueError(
+            f"data.stage2_max_triplets_per_video ({cfg.data.stage2_max_triplets_per_video}) "
+            "must be at least 1."
+        )
+    t = cfg.train
+    if t.w_aux_enc < 0.0:
+        raise ValueError(f"train.w_aux_enc ({t.w_aux_enc}) must be non-negative.")
+    if t.scaler_init_scale_stage1 <= 0.0:
+        raise ValueError(
+            f"train.scaler_init_scale_stage1 ({t.scaler_init_scale_stage1}) must be positive."
+        )
+    if t.scaler_init_scale_stage2 <= 0.0:
+        raise ValueError(
+            f"train.scaler_init_scale_stage2 ({t.scaler_init_scale_stage2}) must be positive."
+        )
+    if t.scaler_growth_interval < 1:
+        raise ValueError(
+            f"train.scaler_growth_interval ({t.scaler_growth_interval}) must be at least 1."
+        )
+    if t.scaler_min_scale <= 0.0:
+        raise ValueError(
+            f"train.scaler_min_scale ({t.scaler_min_scale}) must be positive."
+        )
 
     crop_multiple = 16 if m.track == "A" else 8
     for stage_name, sizes in (

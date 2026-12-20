@@ -160,8 +160,12 @@ def profile_litest_k_complexity(
     w_tr = (w_stem + entry_stride - 1) // entry_stride
     n_tr = h_tr * w_tr
 
-    h_kv = (h_tr + 1) // 2
-    w_kv = (w_tr + 1) // 2
+    kv_stride = int(getattr(cfg, "interp_kv_stride", 1))
+    if kv_stride == 1:
+        h_kv, w_kv = h_tr, w_tr
+    else:
+        h_kv = (h_tr + 1) // 2
+        w_kv = (w_tr + 1) // 2
     n_kv = h_kv * w_kv
 
     c_in = cfg.in_patch_channels
@@ -193,17 +197,21 @@ def profile_litest_k_complexity(
         m_ent = 2 * n_tr * 9 * c0 * c_t
     _add("track_entry", p_ent, m_ent)
 
-    # 3. Varlen Trunk (2 frames at trunk grid).
+    # 3. Varlen Trunk (2 frames at trunk grid; odd blocks may run joint pair self-attention).
     p_tr_tot, m_tr_tot = 0, 0
+    use_pair_attn = bool(getattr(cfg, "use_trunk_pair_attn", False))
+    if use_pair_attn and cfg.use_frame_embed and cfg.use_trunk_attn:
+        p_tr_tot += 2 * c_t  # trunk frame_emb
     for idx in range(cfg.l_trunk):
         if cfg.use_peg and (idx % cfg.peg_every_n == 0):
             p_peg, m_peg = _conv_stats(2 * n_tr, c_t, c_t, 3)
             p_tr_tot += p_peg
             m_tr_tot += m_peg
         if cfg.use_trunk_attn:
+            is_pair = use_pair_attn and (idx % 2 == 1)
             p_sa, m_sa = _self_attn_stats(
-                n_tokens_per_frame=n_tr,
-                n_frames=2,
+                n_tokens_per_frame=(2 * n_tr) if is_pair else n_tr,
+                n_frames=1 if is_pair else 2,
                 dim=c_t,
                 num_heads_q=cfg.num_heads_q,
                 num_heads_kv=cfg.num_heads_kv,
@@ -217,11 +225,16 @@ def profile_litest_k_complexity(
     p_tr_tot += c_t  # norm_out
     _add("trunk", p_tr_tot, m_tr_tot)
 
-    # 4. Temporal Interpolator (1 midpoint frame attending to 2 downsampled endpoint frames).
+    # 4. Temporal Interpolator (1 midpoint frame attending to 2 endpoint frames).
     p_ip_q, m_ip_q = _linear_stats(n_tr, 2 * c_t, c_t, bias=False)
     p_ip_kv, m_ip_kv = _conv_stats(2 * n_kv, c_t, c_t, 3)
     p_ip_tot = p_ip_q + p_ip_kv + c_t  # norm_out
     m_ip_tot = m_ip_q + m_ip_kv
+
+    # Query local positional encoding (q_peg) on the midpoint trunk grid.
+    p_qpeg, m_qpeg = _conv_stats(n_tr, c_t, c_t, 3)
+    p_ip_tot += p_qpeg
+    m_ip_tot += m_qpeg
 
     if cfg.use_frame_embed:
         p_ip_tot += 2 * c_t
@@ -268,10 +281,15 @@ def profile_litest_k_complexity(
             p_dec_tot += p_sk
             m_dec_tot += m_sk
 
+    use_gated_mid_bic = bool(getattr(cfg, "use_gated_mid_bicubic", False))
     if active_track == "A" and cfg.track_a_upsample == "r4":
         p_u1, m_u1 = _conv_stats(3 * n_tr, c_t, 16 * c_in, 3)
         p_dec_tot += p_u1
         m_dec_tot += m_u1
+        if use_gated_mid_bic:
+            p_mb, m_mb = _conv_stats(n_tr, c_t, 16 * 32, 3)
+            p_dec_tot += p_mb
+            m_dec_tot += m_mb
     else:
         n_dec = (2 * h_tr) * (2 * w_tr)
         p_u1, m_u1 = _conv_stats(3 * n_tr, c_t, 4 * c0, 3)
@@ -304,15 +322,26 @@ def profile_litest_k_complexity(
         p_u2, m_u2 = _conv_stats(3 * n_dec, c0, 4 * c_in, 5)
         p_dec_tot += p_rf + c0 + p_u2  # include PReLU params
         m_dec_tot += m_rf + m_u2
+        if use_gated_mid_bic:
+            p_mb, m_mb = _conv_stats(n_dec, c0, 4 * 32, 3)
+            p_dec_tot += p_mb
+            m_dec_tot += m_mb
     _add("decoder", p_dec_tot, m_dec_tot)
 
-    # 6. Training-only AuxLRHead (excluded from inference MACs/FLOPs).
+    # 6. Training-only AuxLRHead & aux_enc_head (excluded from inference MACs/FLOPs).
     aux_params = 0
     if cfg.use_aux_lr_head:
         if active_track == "B":
-            aux_params, _ = _conv_stats(n_tr, c_t, 4 * c_in, 3)
+            aux_lr_params, _ = _conv_stats(n_tr, c_t, 4 * c_in, 3)
         else:
-            aux_params, _ = _conv_stats(n_tr, c_t, c_in, 3)
+            aux_lr_params, _ = _conv_stats(n_tr, c_t, c_in, 3)
+        aux_params += aux_lr_params
+    if getattr(cfg, "use_aux_enc_head", False):
+        if active_track == "B":
+            aux_enc_params, _ = _conv_stats(n_tr, c_t, 4 * c_in, 3)
+        else:
+            aux_enc_params, _ = _conv_stats(n_tr, c_t, c_in, 3)
+        aux_params += aux_enc_params
 
     infer_params = sum(item["params"] for item in breakdown.values())
     total_macs = sum(item["macs"] for item in breakdown.values())

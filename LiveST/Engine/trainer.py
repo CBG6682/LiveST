@@ -76,14 +76,23 @@ class STVSRTrainer:
             betas=tuple(tcfg.adam_betas),
             weight_decay=float(tcfg.weight_decay),
         )
+        warmup_steps = int(tcfg.warmup_steps if self.stage == 1 else tcfg.warmup_steps_stage2)
         self.scheduler = _build_cosine_warmup_scheduler(
             self.optimizer,
             total_steps=self.total_steps,
-            warmup_steps=tcfg.warmup_steps,
+            warmup_steps=warmup_steps,
             lr_max=lr_max,
             lr_min=tcfg.lr_min,
         )
-        self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_cuda)
+        init_scale = float(
+            tcfg.scaler_init_scale_stage1 if self.stage == 1 else tcfg.scaler_init_scale_stage2
+        )
+        self.scaler = torch.amp.GradScaler(
+            "cuda",
+            init_scale=init_scale,
+            growth_interval=int(tcfg.scaler_growth_interval),
+            enabled=self.use_cuda,
+        )
         self.ema = ModelEMA(self.model, decay=tcfg.ema_decay)
 
         self.step = 0
@@ -116,6 +125,8 @@ class STVSRTrainer:
             self.step = state["step"]
             self.epoch = state["epoch"]
             self.best_metric = state["best_metric"]
+            if state.get("history") is not None:
+                self.history = list(state["history"])
             if sampler is not None and state["sampler"] is not None:
                 sampler.load_state_dict(state["sampler"])
             return True
@@ -156,6 +167,7 @@ class STVSRTrainer:
             epoch=self.epoch,
             best_metric=self.best_metric,
             sampler_state=sampler.state_dict() if sampler is not None else None,
+            history=self.history,
             sync_hf=False,
             resume_flag=resume_flag,
         )
@@ -184,6 +196,7 @@ class STVSRTrainer:
         prev_stage_rel_dir: str | None = None,
         sampler: Any | None = None,
         prev_stage_local_dir: str | Path | None = None,
+        extra_val_dataset: Any | None = None,
     ) -> dict[str, Any]:
         """Run training loop up to `total_steps` or `budget_hours` with periodic HF sync."""
         target_steps = self.total_steps if max_steps is None else min(self.total_steps, int(max_steps))
@@ -261,8 +274,19 @@ class STVSRTrainer:
                 scale_before = self.scaler.get_scale() if self.use_cuda else 1.0
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
+                cur_scale = float(self.scaler.get_scale()) if self.use_cuda else 1.0
+                step_skipped = self.use_cuda and (cur_scale < scale_before)
+                if self.use_cuda:
+                    min_scale = float(tcfg.scaler_min_scale)
+                    if cur_scale < min_scale:
+                        reset_scale = max(16.0, min_scale)
+                        self.scaler.update(new_scale=reset_scale)
+                        print(
+                            f"[warn] GradScaler scale ({cur_scale:.2g}) dropped below "
+                            f"scaler_min_scale ({min_scale:.2g}) at step {self.step}; "
+                            f"resetting to {reset_scale:.2g}."
+                        )
                 self.optimizer.zero_grad(set_to_none=True)
-                step_skipped = self.use_cuda and (self.scaler.get_scale() < scale_before)
                 if step_skipped:
                     skipped_steps += 1
                 else:
@@ -305,7 +329,10 @@ class STVSRTrainer:
                         f"t={step_log.get('loss_t', 0.0):.4f} "
                         f"mid={step_log.get('loss_mid', 0.0):.4f} "
                         f"aux={step_log.get('loss_aux_lr', 0.0):.4f} "
-                        f"gnorm={avg_grad_norm:.3f} scale={grad_scale:.0f} "
+                        f"enc={step_log.get('loss_aux_enc', 0.0):.4f} "
+                        f"edge={step_log.get('loss_edge', 0.0):.4f} "
+                        f"fft={step_log.get('loss_fft', 0.0):.4f} "
+                        f"gnorm={avg_grad_norm:.3f} scale={grad_scale:.2g} "
                         f"skip={skipped_steps} lr={lr_now:.2e}"
                     )
 
@@ -332,6 +359,20 @@ class STVSRTrainer:
                         f"PSNR={val_psnr:.3f} dB SSIM={eval_res['ssim_center']:.4f} "
                         f"PSNR_end={eval_res['psnr_endpoints']:.3f} dB"
                     )
+                    if extra_val_dataset is not None:
+                        extra_res = self.evaluator.evaluate(
+                            self.ema.module,
+                            extra_val_dataset,
+                            max_samples=max_val_samples,
+                            compute_tof=False,
+                        )
+                        extra_val_psnr = float(extra_res["psnr_center"])
+                        self.history[-1]["extra_val_psnr"] = extra_val_psnr
+                        print(
+                            f"[Stage {self.stage} | ExtraVal @ {self.step:06d}] "
+                            f"PSNR={extra_val_psnr:.3f} dB SSIM={extra_res['ssim_center']:.4f} "
+                            f"PSNR_end={extra_res['psnr_endpoints']:.3f} dB"
+                        )
                     if val_psnr > self.best_metric:
                         self.best_metric = val_psnr
                         self._save_checkpoint(
