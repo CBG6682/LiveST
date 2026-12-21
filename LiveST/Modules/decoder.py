@@ -178,8 +178,12 @@ class VarlenSharedDecoder(nn.Module):
         track_a_upsample: Literal["r2_x2", "r4"] = "r2_x2",
         in_patch_channels: int = 48,
         use_gated_mid_bicubic: bool = True,
+        final_init_scale: float = 0.2,
+        res_scale_init: float = 1.0,
     ) -> None:
         super().__init__()
+        self.final_init_scale = float(final_init_scale)
+        self.res_scale_init = float(res_scale_init)
         if track not in ("A", "B"):
             raise ValueError(f"track must be 'A' or 'B', got {track!r}.")
         if skip_fuse not in ("add", "concat"):
@@ -287,7 +291,9 @@ class VarlenSharedDecoder(nn.Module):
                 self.mid_bic_ps = VarlenPixelShuffle(upscale_factor=2)
 
         self.res_scale = nn.Parameter(
-            torch.full((self.in_patch_channels,), 0.1, dtype=torch.float32)
+            torch.full(
+                (self.in_patch_channels,), self.res_scale_init, dtype=torch.float32
+            )
         )
         self.reset_parameters()
 
@@ -297,7 +303,7 @@ class VarlenSharedDecoder(nn.Module):
             icnr_init_(
                 self.up_conv1,
                 upscale_factor=4,
-                initializer=_make_fan_in_kaiming_init(0.01),
+                initializer=_make_fan_in_kaiming_init(self.final_init_scale),
             )
         else:
             icnr_init_(
@@ -309,13 +315,13 @@ class VarlenSharedDecoder(nn.Module):
                 icnr_init_(
                     self.up_conv2,
                     upscale_factor=2,
-                    initializer=_make_fan_in_kaiming_init(0.01),
+                    initializer=_make_fan_in_kaiming_init(self.final_init_scale),
                 )
         for m in self.mixers:
             if m.mixer is not None and hasattr(m.mixer, "reset_parameters"):
                 m.mixer.reset_parameters()
         nn.init.ones_(self.norm_out.weight)
-        nn.init.constant_(self.res_scale, 0.1)
+        nn.init.constant_(self.res_scale, self.res_scale_init)
         if self.mid_bic_conv is not None:
             nn.init.zeros_(self.mid_bic_conv.weight)
             if getattr(self.mid_bic_conv, "bias", None) is not None:
@@ -468,8 +474,8 @@ class AuxLRHead(nn.Module):
         c_t: int,
         track: Literal["A", "B"],
         in_patch_channels: int = 48,
-        init_scale: float = 0.01,
-        res_scale_init: float = 0.1,
+        init_scale: float = 0.2,
+        res_scale_init: float = 1.0,
     ) -> None:
         super().__init__()
         if track not in ("A", "B"):

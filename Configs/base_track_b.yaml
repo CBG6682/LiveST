@@ -89,7 +89,7 @@ train:
   w_t1: 0.5
   w_mid: 2.0
   w_aux_lr: 0.2
-  w_aux_enc: 0.05
+  w_aux_enc: 0.02
   w_temp: 0.05
   w_edge: 0.1
   w_fft: 0.05

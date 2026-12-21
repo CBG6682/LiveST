@@ -383,7 +383,7 @@ def evaluate_baseline_predictor(
         "is_published": False,
     }
     if lpips_scores:
-        result["lpips_center"] = float(np.mean(lpips_scores))
+        result["lpips"] = float(np.mean(lpips_scores))
     if tof_vals:
         result["tof"] = float(np.mean(tof_vals))
     return result

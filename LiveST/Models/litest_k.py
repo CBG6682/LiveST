@@ -143,7 +143,7 @@ class LiteSTK(nn.Module):
                 c_t=cfg.c_t,
                 track=cfg.track,
                 in_patch_channels=cfg.in_patch_channels,
-                init_scale=1.0,
+                init_scale=0.5,
                 res_scale_init=1.0,
             )
             if cfg.use_aux_enc_head

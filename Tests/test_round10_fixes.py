@@ -279,3 +279,43 @@ def test_sync_run_artifacts_dry_run_filters_heavy_files(tmp_path: Path) -> None:
     assert "state.pt" not in listed_paths
     assert "data.parquet" not in listed_paths
     assert "cache.pyc" not in listed_paths
+
+
+# --- Round 11: balanced decoder / aux init defaults (AST-based, no CUDA wheels needed) ---
+def _class_init_defaults(path: Path, class_name: str) -> dict[str, Any]:
+    """Return {arg_name: literal_default} of `class_name.__init__` parsed via AST."""
+    import ast
+
+    tree = ast.parse(path.read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            for fn in node.body:
+                if isinstance(fn, ast.FunctionDef) and fn.name == "__init__":
+                    args = fn.args.args[-len(fn.args.defaults):]
+                    return {a.arg: ast.literal_eval(d) for a, d in zip(args, fn.args.defaults)}
+    raise AssertionError(f"{class_name}.__init__ not found in {path}")
+
+
+def test_round11_balanced_decoder_and_aux_init_defaults() -> None:
+    import ast
+
+    root = Path(__file__).resolve().parents[1]
+    dec_path = root / "LiveST" / "Modules" / "decoder.py"
+    dec = _class_init_defaults(dec_path, "VarlenSharedDecoder")
+    assert dec["final_init_scale"] == 0.2
+    assert dec["res_scale_init"] == 1.0
+    aux = _class_init_defaults(dec_path, "AuxLRHead")
+    assert aux["init_scale"] == 0.2
+    assert aux["res_scale_init"] == 1.0
+
+    # aux_enc_head in LiteSTK must be built with init_scale=0.5
+    tree = ast.parse((root / "LiveST" / "Models" / "litest_k.py").read_text())
+    found = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "AuxLRHead":
+            kw = {k.arg: k.value for k in node.keywords}
+            if "use_aux_enc_head" in ast.dump(node):
+                continue
+            if isinstance(kw.get("init_scale"), ast.Constant) and kw["init_scale"].value == 0.5:
+                found = True
+    assert found, "aux_enc_head init_scale=0.5 not found in LiteSTK"
