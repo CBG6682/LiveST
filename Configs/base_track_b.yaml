@@ -96,9 +96,10 @@ train:
   p_random_t: 0.0
   log_every_steps: 100
   val_every_steps: 2000
+  val_every_steps_stage2: 500
   ckpt_every_steps: 5000
   hf_sync_every_minutes: 30.0
-  budget_hours: 8.0
+  budget_hours: 9.5
 
 hf:
   repo_id: CBG6682/LiveST

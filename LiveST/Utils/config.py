@@ -122,9 +122,10 @@ class TrainConfig:
     p_random_t: float = 0.0
     log_every_steps: int = 100
     val_every_steps: int = 2000
+    val_every_steps_stage2: int = 500
     ckpt_every_steps: int = 5000
     hf_sync_every_minutes: float = 30.0
-    budget_hours: float = 8.0
+    budget_hours: float = 9.5
 
 
 @dataclass
@@ -274,6 +275,10 @@ def validate_config(cfg: ExperimentConfig) -> None:
     if t.scaler_min_scale <= 0.0:
         raise ValueError(
             f"train.scaler_min_scale ({t.scaler_min_scale}) must be positive."
+        )
+    if t.val_every_steps_stage2 < 0:
+        raise ValueError(
+            f"train.val_every_steps_stage2 ({t.val_every_steps_stage2}) must be non-negative."
         )
 
     crop_multiple = 16 if m.track == "A" else 8

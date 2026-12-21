@@ -28,6 +28,7 @@ train:
   warmup_steps: 5
   log_every_steps: 10
   val_every_steps: 25
+  val_every_steps_stage2: 20
   ckpt_every_steps: 25
   hf_sync_every_minutes: 5.0
   budget_hours: 0.5

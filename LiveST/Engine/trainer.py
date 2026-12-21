@@ -207,6 +207,81 @@ class STVSRTrainer:
                     f"{exc}. Local checkpoint is preserved at {slot_dir}."
                 )
 
+    def _resolve_val_every_steps(self) -> int:
+        """Resolve effective validation interval for the active training stage."""
+        tcfg = self.cfg.train
+        v1 = int(tcfg.val_every_steps)
+        if self.stage == 1:
+            return v1
+        v2 = int(getattr(tcfg, "val_every_steps_stage2", 0))
+        if v1 > 0 and v2 > 0:
+            return min(v1, v2)
+        if v1 > 0:
+            return v1
+        if v2 > 0:
+            return v2
+        return 0
+
+    def _run_validation(
+        self,
+        val_dataset: Any,
+        extra_val_dataset: Any | None,
+        max_val_samples: int | None,
+        sampler: Any | None,
+        first_fresh_save: bool,
+    ) -> bool:
+        """Evaluate EMA weights on validation sets and update the best checkpoint."""
+        if self.evaluator is None:
+            return first_fresh_save
+        eval_res = self.evaluator.evaluate(
+            self.ema.module,
+            val_dataset,
+            max_samples=max_val_samples,
+            compute_tof=False,
+        )
+        val_psnr = float(eval_res["psnr_center"])
+        if self.history and self.history[-1]["step"] == float(self.step):
+            self.history[-1]["val_psnr"] = val_psnr
+        else:
+            self.history.append({"step": float(self.step), "val_psnr": val_psnr})
+
+        print(
+            f"[Stage {self.stage} | Val @ {self.step:06d}] "
+            f"PSNR={val_psnr:.3f} dB SSIM={eval_res['ssim_center']:.4f} "
+            f"PSNR_end={eval_res['psnr_endpoints']:.3f} dB"
+        )
+        extra_val_psnr: float | None = None
+        if extra_val_dataset is not None:
+            extra_res = self.evaluator.evaluate(
+                self.ema.module,
+                extra_val_dataset,
+                max_samples=max_val_samples,
+                compute_tof=False,
+            )
+            extra_val_psnr = float(extra_res["psnr_center"])
+            self.history[-1]["extra_val_psnr"] = extra_val_psnr
+            print(
+                f"[Stage {self.stage} | ExtraVal @ {self.step:06d}] "
+                f"PSNR={extra_val_psnr:.3f} dB SSIM={extra_res['ssim_center']:.4f} "
+                f"PSNR_end={extra_res['psnr_endpoints']:.3f} dB"
+            )
+        selection_metric = (
+            0.5 * (val_psnr + extra_val_psnr)
+            if (self.stage == 2 and extra_val_psnr is not None)
+            else val_psnr
+        )
+        if selection_metric > self.best_metric:
+            self.best_metric = selection_metric
+            self._save_checkpoint(
+                slot="best",
+                sampler=sampler,
+                sync_hf=True,
+                resume_flag=not first_fresh_save,
+                fatal_hf=False,
+            )
+            first_fresh_save = False
+        return first_fresh_save
+
     def fit(
         self,
         train_loader: Any,
@@ -222,6 +297,8 @@ class STVSRTrainer:
         target_steps = self.total_steps if max_steps is None else min(self.total_steps, int(max_steps))
         tcfg = self.cfg.train
         grad_accum = max(1, int(tcfg.grad_accum_steps))
+        val_every = self._resolve_val_every_steps()
+        last_val_step = -1
         sync_interval_s = max(0.0, float(tcfg.hf_sync_every_minutes) * 60.0)
         budget_s = float(tcfg.budget_hours) * 3600.0 if tcfg.budget_hours > 0 else float("inf")
 
@@ -359,56 +436,17 @@ class STVSRTrainer:
                 if (
                     self.evaluator is not None
                     and val_dataset is not None
-                    and tcfg.val_every_steps > 0
-                    and self.step % tcfg.val_every_steps == 0
+                    and val_every > 0
+                    and (self.step % val_every == 0 or self.step == target_steps)
                 ):
-                    eval_res = self.evaluator.evaluate(
-                        self.ema.module,
-                        val_dataset,
-                        max_samples=max_val_samples,
-                        compute_tof=False,
+                    first_fresh_save = self._run_validation(
+                        val_dataset=val_dataset,
+                        extra_val_dataset=extra_val_dataset,
+                        max_val_samples=max_val_samples,
+                        sampler=sampler,
+                        first_fresh_save=first_fresh_save,
                     )
-                    val_psnr = float(eval_res["psnr_center"])
-                    if self.history and self.history[-1]["step"] == float(self.step):
-                        self.history[-1]["val_psnr"] = val_psnr
-                    else:
-                        self.history.append({"step": float(self.step), "val_psnr": val_psnr})
-
-                    print(
-                        f"[Stage {self.stage} | Val @ {self.step:06d}] "
-                        f"PSNR={val_psnr:.3f} dB SSIM={eval_res['ssim_center']:.4f} "
-                        f"PSNR_end={eval_res['psnr_endpoints']:.3f} dB"
-                    )
-                    extra_val_psnr: float | None = None
-                    if extra_val_dataset is not None:
-                        extra_res = self.evaluator.evaluate(
-                            self.ema.module,
-                            extra_val_dataset,
-                            max_samples=max_val_samples,
-                            compute_tof=False,
-                        )
-                        extra_val_psnr = float(extra_res["psnr_center"])
-                        self.history[-1]["extra_val_psnr"] = extra_val_psnr
-                        print(
-                            f"[Stage {self.stage} | ExtraVal @ {self.step:06d}] "
-                            f"PSNR={extra_val_psnr:.3f} dB SSIM={extra_res['ssim_center']:.4f} "
-                            f"PSNR_end={extra_res['psnr_endpoints']:.3f} dB"
-                        )
-                    selection_metric = (
-                        0.5 * (val_psnr + extra_val_psnr)
-                        if (self.stage == 2 and extra_val_psnr is not None)
-                        else val_psnr
-                    )
-                    if selection_metric > self.best_metric:
-                        self.best_metric = selection_metric
-                        self._save_checkpoint(
-                            slot="best",
-                            sampler=sampler,
-                            sync_hf=True,
-                            resume_flag=not first_fresh_save,
-                            fatal_hf=False,
-                        )
-                        first_fresh_save = False
+                    last_val_step = self.step
 
                 if tcfg.ckpt_every_steps > 0 and self.step % tcfg.ckpt_every_steps == 0:
                     now = time.monotonic()
@@ -454,6 +492,23 @@ class STVSRTrainer:
             self.epoch += 1
             if sampler is not None and hasattr(sampler, "set_epoch"):
                 sampler.set_epoch(self.epoch, reset_cursor=True)
+
+        # Validate once before exit when stopped early by time budget so `best/` exists.
+        if (
+            stopped_by_budget
+            and self.evaluator is not None
+            and val_dataset is not None
+            and val_every > 0
+            and steps_this_run > 0
+            and last_val_step != self.step
+        ):
+            first_fresh_save = self._run_validation(
+                val_dataset=val_dataset,
+                extra_val_dataset=extra_val_dataset,
+                max_val_samples=max_val_samples,
+                sampler=sampler,
+                first_fresh_save=first_fresh_save,
+            )
 
         # Always save final `last/` checkpoint and sync to HF if enabled.
         self._save_checkpoint(

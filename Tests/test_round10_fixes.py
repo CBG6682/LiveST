@@ -496,3 +496,177 @@ def test_trainer_stage2_no_resume_clears_stale_and_warm_starts_stage1_best(
                 sys.modules.pop("LiveST.Engine.evaluator", None)
             if not had_collator:
                 sys.modules.pop("LiveST.Data.collator", None)
+
+
+# --- Round 13: pre-demo Stage 2 val schedule, --require-prev-done, infer.py HF pull, and demo.ipynb ---
+def _cli_flag_names(path: Path) -> set[str]:
+    """Extract literal CLI flag strings passed as the first arg to `add_argument(...)`."""
+    import ast
+
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    flags: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            flags.add(node.args[0].value)
+    return flags
+
+
+def _defined_function_names(path: Path) -> set[str]:
+    """Return top-level function names defined in a Python file."""
+    import ast
+
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+
+def test_round13_pre_demo_config_cli_and_notebook() -> None:
+    """Verify Round 13 config defaults, YAML files, CLI flags, and demo.ipynb wiring."""
+    import yaml
+
+    from LiveST.Utils.config import TrainConfig
+
+    assert TrainConfig().val_every_steps_stage2 == 500
+    assert TrainConfig().budget_hours == 9.5
+
+    root = Path(__file__).resolve().parents[1]
+    for yaml_name in ("base_track_a.yaml", "base_track_b.yaml"):
+        cfg_raw = yaml.safe_load((root / "Configs" / yaml_name).read_text(encoding="utf-8"))
+        assert cfg_raw["train"]["val_every_steps"] == 2000, yaml_name
+        assert cfg_raw["train"]["val_every_steps_stage2"] == 500, yaml_name
+        assert float(cfg_raw["train"]["budget_hours"]) == 9.5, yaml_name
+
+    smoke_raw = yaml.safe_load((root / "Configs" / "smoke.yaml").read_text(encoding="utf-8"))
+    assert smoke_raw["train"]["val_every_steps"] == 25
+    assert smoke_raw["train"]["val_every_steps_stage2"] == 20
+
+    train_py = root / "Scripts" / "train.py"
+    assert "--require-prev-done" in _cli_flag_names(train_py)
+    assert "_prev_stage_is_done" in _defined_function_names(train_py)
+
+    infer_py = root / "Scripts" / "infer.py"
+    infer_flags = _cli_flag_names(infer_py)
+    assert "--hf-ckpt-rel" in infer_flags
+    assert "--set" in infer_flags
+    infer_funcs = _defined_function_names(infer_py)
+    assert "_parse_overrides" in infer_funcs
+    assert "_strip_hf_prefix" in infer_funcs
+
+    nb = json.loads((root / "demo.ipynb").read_text(encoding="utf-8"))
+    cell_sources = ["".join(cell["source"]) for cell in nb["cells"]]
+    full_src = "\n".join(cell_sources)
+    assert "6k steps" not in full_src
+    assert "3k steps" in full_src
+    assert "val every 500 steps" in full_src
+    assert "--require-prev-done" in full_src
+    assert "--hf-ckpt-rel checkpoints/track_a/small/track_a_small_v2/stage2/best" in full_src
+    upload_lines = [line for line in full_src.splitlines() if "hf_sync.py upload" in line]
+    assert upload_lines and any("Configs/base_track_a.yaml" in line for line in upload_lines)
+
+
+def test_trainer_stage2_val_schedule_and_final_step_validation(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Verify STVSRTrainer Stage 2 validates on val_every_steps_stage2 and always at target_steps."""
+    import math
+
+    stubbed_varlen_conv = "varlen_convolution" not in sys.modules
+    had_trainer = "LiveST.Engine.trainer" in sys.modules
+    had_evaluator = "LiveST.Engine.evaluator" in sys.modules
+    had_collator = "LiveST.Data.collator" in sys.modules
+    if stubbed_varlen_conv:
+        stub = types.ModuleType("varlen_convolution")
+        stub.images_to_varlen_patches = lambda *args, **kwargs: None  # type: ignore[attr-defined]
+        stub.varlen_patches_to_images = lambda *args, **kwargs: []  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "varlen_convolution", stub)
+
+    try:
+        from LiveST.Engine.checkpoint import CheckpointManager
+
+        trainer_mod = importlib.import_module("LiveST.Engine.trainer")
+
+        def _run_case(
+            case_name: str,
+            val_every_steps: int,
+            val_every_steps_stage2: int,
+        ) -> tuple[list[int], dict[str, Any], Path]:
+            cfg = ExperimentConfig()
+            cfg.train.resume = False
+            cfg.hf.enabled = False
+            cfg.train.stage2_steps = 5
+            cfg.train.val_every_steps = val_every_steps
+            cfg.train.val_every_steps_stage2 = val_every_steps_stage2
+            cfg.train.ckpt_every_steps = 0
+            cfg.train.log_every_steps = 10
+            cfg.train.budget_hours = 1.0
+            cfg.data.pin_memory = False
+
+            stage2_dir = tmp_path / case_name / "stage2"
+            ckpt_mgr = CheckpointManager(local_dir=stage2_dir)
+            val_steps: list[int] = []
+            trainer_holder: dict[str, Any] = {}
+
+            class _FakeEvaluator:
+                def evaluate(
+                    self,
+                    model: nn.Module,
+                    dataset: Any,
+                    max_samples: int | None = None,
+                    compute_tof: bool = False,
+                ) -> dict[str, float]:
+                    del model, dataset, max_samples, compute_tof
+                    cur_step = int(trainer_holder["trainer"].step)
+                    val_steps.append(cur_step)
+                    return {
+                        "psnr_center": 30.0 + float(cur_step) * 0.1,
+                        "ssim_center": 0.9,
+                        "psnr_endpoints": 31.0,
+                    }
+
+            trainer = trainer_mod.STVSRTrainer(
+                cfg=cfg,
+                model=nn.Linear(4, 4),
+                ckpt_manager=ckpt_mgr,
+                stage=2,
+                device="cpu",
+                evaluator=_FakeEvaluator(),
+            )
+            trainer_holder["trainer"] = trainer
+            trainer.criterion = lambda out, batch, stage=2: (  # type: ignore[assignment]
+                out.pow(2).mean(),
+                {"loss_total": float(out.pow(2).mean().detach().item())},
+            )
+            loader = [torch.ones(2, 4) for _ in range(6)]
+            summary = trainer.fit(train_loader=loader, val_dataset=[{"id": 0}], max_steps=5)
+            return val_steps, summary, stage2_dir
+
+        # Case 1: Stage 2 uses val_every_steps_stage2=3 and also validates at target_steps=5.
+        steps_s2, summary_s2, dir_s2 = _run_case("s2_override", val_every_steps=2000, val_every_steps_stage2=3)
+        assert steps_s2 == [3, 5]
+        assert summary_s2["step"] == 5
+        assert summary_s2["completed"] is True
+        assert summary_s2["best_metric"] is not None and math.isfinite(summary_s2["best_metric"])
+        assert (dir_s2 / "best" / "model.safetensors").is_file()
+
+        # Case 2: Backward compatibility when val_every_steps=2 < val_every_steps_stage2=500.
+        steps_compat, summary_compat, dir_compat = _run_case("s2_compat", val_every_steps=2, val_every_steps_stage2=500)
+        assert steps_compat == [2, 4, 5]
+        assert summary_compat["step"] == 5
+        assert summary_compat["completed"] is True
+        assert summary_compat["best_metric"] is not None and math.isfinite(summary_compat["best_metric"])
+        assert (dir_compat / "best" / "model.safetensors").is_file()
+    finally:
+        if stubbed_varlen_conv:
+            if not had_trainer:
+                sys.modules.pop("LiveST.Engine.trainer", None)
+            if not had_evaluator:
+                sys.modules.pop("LiveST.Engine.evaluator", None)
+            if not had_collator:
+                sys.modules.pop("LiveST.Data.collator", None)

@@ -57,6 +57,19 @@ def _parse_overrides(pairs: list[str] | None) -> dict[str, Any]:
     return overrides
 
 
+def _prev_stage_is_done(
+    prev_stage_local_dir: Path | None,
+    prev_stage_rel_dir: str | None,
+    hf: HFStorageManager | None,
+) -> bool:
+    """Return True if the previous stage has a `done.json` marker locally or on HF."""
+    if prev_stage_local_dir is not None and (prev_stage_local_dir / "done.json").is_file():
+        return True
+    if hf is not None and hf.enabled and prev_stage_rel_dir is not None:
+        return bool(hf.file_exists(f"{prev_stage_rel_dir}/done.json"))
+    return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train LiteST-K (Stage 1 or Stage 2).")
     parser.add_argument("--config", type=str, required=True, help="Base YAML config path.")
@@ -72,6 +85,12 @@ def main() -> None:
     parser.add_argument("--max-val-samples", type=int, default=None, help="Optional cap on validation samples.")
     parser.add_argument("--resume", dest="resume", action="store_true", default=None, help="Enable resume from checkpoint.")
     parser.add_argument("--no-resume", dest="resume", action="store_false", default=None, help="Start fresh for this stage.")
+    parser.add_argument(
+        "--require-prev-done",
+        action="store_true",
+        default=False,
+        help="Abort Stage 2 if Stage 1 done.json is missing locally and on HF.",
+    )
     parser.add_argument("--smoke-test", action="store_true", help="Run a short 2-step smoke check.")
     args = parser.parse_args()
 
@@ -84,6 +103,7 @@ def main() -> None:
         args.max_steps = 2
         cfg.train.log_every_steps = 1
         cfg.train.val_every_steps = 2
+        cfg.train.val_every_steps_stage2 = 2
         cfg.train.ckpt_every_steps = 2
         cfg.train.resume = False
 
@@ -105,6 +125,12 @@ def main() -> None:
     )
 
     hf = HFStorageManager(cfg.hf) if cfg.hf.enabled else None
+    if args.stage == 2 and args.require_prev_done:
+        if not _prev_stage_is_done(prev_stage_local_dir, prev_stage_rel_dir, hf):
+            raise RuntimeError(
+                "Stage 1 has not completed (stage1/done.json missing locally and on HF). "
+                "Resume Stage 1 to completion before running Stage 2."
+            )
     ckpt_dir = Path(args.ckpt_dir) / cfg.train.run_name / stage_name
     ckpt_manager = CheckpointManager(local_dir=ckpt_dir, hf_manager=hf, stage_rel_dir=stage_rel_dir)
 
