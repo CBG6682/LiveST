@@ -32,6 +32,7 @@ def _tiny_cfg(
     track: str = "A",
     decoder_mixer: str = "gdn_bidir",
     decoder_mixer_depth: int = 2,
+    use_aux_enc_head: bool = False,
 ) -> ModelConfig:
     return ModelConfig(
         track=track,
@@ -50,7 +51,7 @@ def _tiny_cfg(
         use_trunk_pair_attn=True,
         interp_kv_stride=1,
         use_gated_mid_bicubic=True,
-        use_aux_enc_head=True,
+        use_aux_enc_head=use_aux_enc_head,
     )
 
 
@@ -129,15 +130,24 @@ def test_varlen_batch_parity_two_crops(track: str) -> None:
 
 @requires_cuda_kernels
 @pytest.mark.parametrize("track", ["A", "B"])
-def test_gradient_flow_no_nan_inf(track: str) -> None:
+@pytest.mark.parametrize("use_aux_enc_head", [False, True])
+def test_gradient_flow_no_nan_inf(track: str, use_aux_enc_head: bool) -> None:
     """Forward + backward in FP16 must produce finite gradients across learnable parameters."""
     torch.manual_seed(7)
     model = (
-        build_litest_k(_tiny_cfg(track=track, decoder_mixer="gdn_bidir", decoder_mixer_depth=2))
+        build_litest_k(
+            _tiny_cfg(
+                track=track,
+                decoder_mixer="gdn_bidir",
+                decoder_mixer_depth=2,
+                use_aux_enc_head=use_aux_enc_head,
+            )
+        )
         .cuda()
         .train()
     )
-    criterion = LiteSTKLoss(TrainConfig()).cuda()
+    train_cfg = TrainConfig(w_aux_enc=0.02 if use_aux_enc_head else 0.0)
+    criterion = LiteSTKLoss(train_cfg).cuda()
     collator = VarlenSTVSRCollator(
         track=track,
         patch_size=4,
@@ -152,7 +162,10 @@ def test_gradient_flow_no_nan_inf(track: str) -> None:
         loss, logs = criterion(out, batch, stage=2)
 
     assert torch.isfinite(loss), f"Non-finite loss: {logs}"
-    assert out.aux_lr_enc is not None
+    if use_aux_enc_head:
+        assert out.aux_lr_enc is not None
+    else:
+        assert out.aux_lr_enc is None
     loss.backward()
 
     grad_names: set[str] = set()
@@ -167,11 +180,16 @@ def test_gradient_flow_no_nan_inf(track: str) -> None:
         "trunk.frame_emb.weight",
         "interpolator.frame_emb.weight",
         "decoder.mid_bic_conv.weight",
+        "decoder.mixers.0.mixer.mlp_W_gate_up.weight",
+        "decoder.refine2.weight",
         "mid_skip_gate.weight",
         "mid_skip_gate.bias",
     ):
         assert expected in grad_names, f"Expected parameter missing from grad check: {expected}"
-    assert any(n.startswith("aux_enc_head.") for n in grad_names)
+    if use_aux_enc_head:
+        assert any(n.startswith("aux_enc_head.") for n in grad_names)
+    else:
+        assert not any(n.startswith("aux_enc_head.") for n in grad_names)
     assert any(n.startswith("decoder.mixers.0.") for n in grad_names)
     assert any(n.startswith("decoder.mixers.1.") for n in grad_names)
 
@@ -226,6 +244,8 @@ def test_litestk_config_class_importable() -> None:
     assert cfg.use_trunk_pair_attn is True
     assert cfg.interp_kv_stride == 1
     assert cfg.use_gated_mid_bicubic is True
-    assert cfg.use_aux_enc_head is True
+    assert cfg.use_aux_enc_head is False
+    assert ModelConfig().use_aux_enc_head is False
+    assert _tiny_cfg(track="A", use_aux_enc_head=True).use_aux_enc_head is True
     if HAS_ALL_KERNELS:
         assert LiteSTK is not None

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import yaml
 from torch.utils.data import DataLoader
@@ -26,6 +28,15 @@ from LiveST.Utils.config import load_config
 from LiveST.Utils.env import seed_everything
 from LiveST.Utils.hf_sync import HFStorageManager
 from LiveST.Utils.visualize import plot_training_curves
+
+
+def _worker_init_fn(worker_id: int) -> None:
+    """Seed Python, NumPy, and PyTorch RNGs deterministically per DataLoader worker."""
+    del worker_id
+    worker_seed = torch.initial_seed() % (2**32)
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+    torch.manual_seed(worker_seed)
 
 
 def _parse_overrides(pairs: list[str] | None) -> dict[str, Any]:
@@ -124,12 +135,15 @@ def main() -> None:
         include_gt=True,
         interp_kv_stride=cfg.model.interp_kv_stride,
     )
+    loader_gen = torch.Generator().manual_seed(cfg.train.seed)
     train_loader = DataLoader(
         train_ds,
         batch_sampler=sampler,
         num_workers=cfg.data.num_workers,
         collate_fn=collator,
         pin_memory=False,
+        worker_init_fn=_worker_init_fn,
+        generator=loader_gen,
     )
 
     val_ds = VideoEvalDataset(args.val_dir, split="val") if args.val_dir else None

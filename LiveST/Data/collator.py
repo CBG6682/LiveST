@@ -85,6 +85,10 @@ class VarlenSTVSRBatch:
     hw_dec_mid: Tensor | None = None
     t_per_tok_hr: Tensor | None = None
 
+    # Precomputed CPU metadata tuples to avoid CUDA syncs inside Edge/FFT losses.
+    cu_hr_b_list: tuple[int, ...] | None = None
+    hw_hr_b_list: tuple[tuple[int, int], ...] | None = None
+
     def to(self, device: torch.device | str, non_blocking: bool = False) -> VarlenSTVSRBatch:
         """Move all tensor fields in the batch to `device`."""
         kwargs: dict[str, Any] = {}
@@ -328,6 +332,8 @@ class VarlenSTVSRCollator:
         hw_hr_b = hw_hr_3b[num_2b:].clone().contiguous()
         orig_hr_hw = orig_hr_3b[num_2b:].clone().contiguous()
         cu_hr_b = _cu_from_lengths(hr_lens_mid)
+        cu_hr_b_list = tuple(int(v) for v in cu_hr_b.tolist())
+        hw_hr_b_list = tuple((int(r[0]), int(r[1])) for r in hw_hr_b.tolist())
 
         # Temporal conditioning tensors (precomputed on CPU).
         t_vals = torch.tensor(t_list, dtype=torch.float32)
@@ -463,6 +469,8 @@ class VarlenSTVSRCollator:
             cu_dec_mid=cu_dec_mid,
             hw_dec_mid=hw_dec_mid,
             t_per_tok_hr=t_per_tok_hr,
+            cu_hr_b_list=cu_hr_b_list,
+            hw_hr_b_list=hw_hr_b_list,
         )
 
 

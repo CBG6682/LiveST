@@ -72,13 +72,14 @@ class VarlenDecoderMixer(nn.Module):
             num_q_heads = max(1, (self.dim + 63) // 64)
             num_kv_heads = num_q_heads
             scan_mode = _UNIDIR_SCAN_SCHEDULE[self.layer_idx % len(_UNIDIR_SCAN_SCHEDULE)]
-            self.norm = VarlenRMSNorm(self.dim)
+            self.norm = None
             self.mixer = VisionDeltaBlock(
                 d_model=self.dim,
                 num_q_heads=num_q_heads,
                 num_kv_heads=num_kv_heads,
                 d_k=64,
                 d_v=64,
+                hidden_dim=2 * self.dim,
                 scan_mode=scan_mode,
                 bidirectional=(mixer_type == "gdn_bidir"),
             )
@@ -96,17 +97,18 @@ class VarlenDecoderMixer(nn.Module):
         max_seqlen: int | None = None,
         scan_cache: VisionScanCache | None = None,
     ) -> Tensor:
-        """Apply the configured spatial mixer with a residual connection.
+        """Apply the configured spatial mixer (attn uses external residual; gdn_* fuses PreNorm+residuals+SwiGLU).
 
         Shape:
             x: [L, D] (fp16/fp32) -> [L, D] (same dtype as x)
             cu_seqlens: [B+1] (int32)
             grid_hw: [B, 2] (int32)
         """
-        if x.shape[0] == 0 or self.mixer is None or self.norm is None:
+        if x.shape[0] == 0 or self.mixer is None:
             return x
-        x_norm = self.norm(x)
         if self.mixer_type == "attn":
+            assert self.norm is not None
+            x_norm = self.norm(x)
             y = varlen_gqa_attention(
                 x=x_norm.to(torch.float16).contiguous(),
                 w_qkv=self.mixer.qkv_proj.weight.to(torch.float16),
@@ -120,46 +122,46 @@ class VarlenDecoderMixer(nn.Module):
                 is_causal=False,
                 offsets=None,
             )
-        else:
-            m = self.mixer
-            y, _ = apply_vision_deltablock(
-                x=x_norm.to(torch.float16).contiguous(),
-                cu_seqlens=cu_seqlens.to(torch.int32).contiguous(),
-                grid_hw=grid_hw.to(torch.int32).contiguous(),
-                W_proj=m.W_proj.weight.to(torch.float16),
-                conv_weight=m.conv_weight.to(torch.float16),
-                A_log=m.A_log.float(),
-                dt_bias=m.dt_bias.float(),
-                o_norm_weight=m.o_norm_weight.to(torch.float16),
-                W_out=m.W_out.weight.to(torch.float16),
-                num_q_heads=m.num_q_heads,
-                num_kv_heads=m.num_kv_heads,
-                norm1_weight=m.norm1_weight.to(torch.float16) if m.norm1_weight is not None else None,
-                norm2_weight=m.norm2_weight.to(torch.float16) if m.norm2_weight is not None else None,
-                mlp_W_gate_up=(
-                    m.mlp_W_gate_up.weight.to(torch.float16)
-                    if m.mlp_W_gate_up is not None
-                    else None
-                ),
-                mlp_W_down=(
-                    m.mlp_W_down.weight.to(torch.float16)
-                    if m.mlp_W_down is not None
-                    else None
-                ),
-                d_k=m.d_k,
-                d_v=m.d_v,
-                conv_size=m.conv_size,
-                chunk_size=m.chunk_size,
-                scale=m.scale,
-                eps=m.eps,
-                allow_neg_eigval=m.allow_neg_eigval,
-                beta_guard=m.beta_guard,
-                scan_mode=m.scan_mode,
-                bidirectional=m.bidirectional,
-                bidir_merge_scale=m.bidir_merge_scale,
-                scan_cache=scan_cache,
-            )
-        return x + y.to(x.dtype)
+            return x + y.to(x.dtype)
+        m = self.mixer
+        y, _ = apply_vision_deltablock(
+            x=x.to(torch.float16).contiguous(),
+            cu_seqlens=cu_seqlens.to(torch.int32).contiguous(),
+            grid_hw=grid_hw.to(torch.int32).contiguous(),
+            W_proj=m.W_proj.weight.to(torch.float16),
+            conv_weight=m.conv_weight.to(torch.float16),
+            A_log=m.A_log.float(),
+            dt_bias=m.dt_bias.float(),
+            o_norm_weight=m.o_norm_weight.to(torch.float16),
+            W_out=m.W_out.weight.to(torch.float16),
+            num_q_heads=m.num_q_heads,
+            num_kv_heads=m.num_kv_heads,
+            norm1_weight=m.norm1_weight.to(torch.float16) if m.norm1_weight is not None else None,
+            norm2_weight=m.norm2_weight.to(torch.float16) if m.norm2_weight is not None else None,
+            mlp_W_gate_up=(
+                m.mlp_W_gate_up.weight.to(torch.float16)
+                if m.mlp_W_gate_up is not None
+                else None
+            ),
+            mlp_W_down=(
+                m.mlp_W_down.weight.to(torch.float16)
+                if m.mlp_W_down is not None
+                else None
+            ),
+            d_k=m.d_k,
+            d_v=m.d_v,
+            conv_size=m.conv_size,
+            chunk_size=m.chunk_size,
+            scale=m.scale,
+            eps=m.eps,
+            allow_neg_eigval=m.allow_neg_eigval,
+            beta_guard=m.beta_guard,
+            scan_mode=m.scan_mode,
+            bidirectional=m.bidirectional,
+            bidir_merge_scale=m.bidir_merge_scale,
+            scan_cache=scan_cache,
+        )
+        return y.to(x.dtype)
 
 
 class VarlenSharedDecoder(nn.Module):
@@ -178,8 +180,8 @@ class VarlenSharedDecoder(nn.Module):
         track_a_upsample: Literal["r2_x2", "r4"] = "r2_x2",
         in_patch_channels: int = 48,
         use_gated_mid_bicubic: bool = True,
-        final_init_scale: float = 0.2,
-        res_scale_init: float = 1.0,
+        final_init_scale: float = 0.03,
+        res_scale_init: float = 0.1,
     ) -> None:
         super().__init__()
         self.final_init_scale = float(final_init_scale)
@@ -234,9 +236,11 @@ class VarlenSharedDecoder(nn.Module):
                 dtype=torch.float32,
             )
             self.ps1 = VarlenPixelShuffle(upscale_factor=4)
+            self.up1_act = None
             self.mixers = nn.ModuleList()
             self.refine = None
             self.refine_act = None
+            self.refine2 = None
             self.norm_out = VarlenRMSNorm(self.c_t)
             self.up_conv2 = None
             self.ps2 = None
@@ -245,6 +249,7 @@ class VarlenSharedDecoder(nn.Module):
                 self.c_t, 4 * self.c0, kernel_size=3, stride=1, dtype=torch.float32
             )
             self.ps1 = VarlenPixelShuffle(upscale_factor=2)
+            self.up1_act = nn.PReLU(num_parameters=self.c0)
             if mixer_type == "none":
                 self.mixers = nn.ModuleList()
             else:
@@ -258,6 +263,9 @@ class VarlenSharedDecoder(nn.Module):
                 self.c0, self.c0, kernel_size=3, stride=1, dtype=torch.float32
             )
             self.refine_act = nn.PReLU(num_parameters=self.c0)
+            self.refine2 = VarlenConv2d(
+                self.c0, self.c0, kernel_size=3, stride=1, dtype=torch.float32
+            )
             self.norm_out = VarlenRMSNorm(self.c0)
             self.up_conv2 = VarlenConv2d(
                 self.c0,
@@ -274,7 +282,7 @@ class VarlenSharedDecoder(nn.Module):
             if self.track == "A" and self.track_a_upsample == "r4":
                 self.mid_bic_conv = VarlenConv2d(
                     self.c_t,
-                    16 * 32,
+                    16 * 16,
                     kernel_size=3,
                     stride=1,
                     dtype=torch.float32,
@@ -283,7 +291,7 @@ class VarlenSharedDecoder(nn.Module):
             else:
                 self.mid_bic_conv = VarlenConv2d(
                     self.c0,
-                    4 * 32,
+                    4 * 16,
                     kernel_size=3,
                     stride=1,
                     dtype=torch.float32,
@@ -367,13 +375,13 @@ class VarlenSharedDecoder(nn.Module):
             target_hr_hw_mid: [B, 2] (int32) | None
             returns:
                 return_mid_gate=False: (pred_res_3b: [L_hr_3b, 48], cu_hr_3b: [3B+1], hw_hr_3b: [3B, 2])
-                return_mid_gate=True: (..., mid_bic_logits: [L_hr_mid, 32] (fp32) | None)
+                return_mid_gate=True: (..., mid_bic_logits: [L_hr_mid, 16] (fp32) | None)
         """
         if f_3b.shape[0] == 0:
             empty_out = f_3b.new_empty((0, self.in_patch_channels))
             if return_mid_gate:
                 empty_gate = (
-                    f_3b.new_empty((0, 32), dtype=torch.float32)
+                    f_3b.new_empty((0, 16), dtype=torch.float32)
                     if self.use_gated_mid_bicubic
                     else None
                 )
@@ -417,7 +425,8 @@ class VarlenSharedDecoder(nn.Module):
             x, cu_mid, hw_mid = self.ps1(x, cu_x, hw_x, target_hw=hw_stem_3b)
             x = self._fuse_skip(x, s_stem_3b)
 
-        x = x.to(f_3b.dtype)
+        assert self.up1_act is not None
+        x = self.up1_act(x.to(f_3b.dtype))
         if len(self.mixers) > 0:
             active_cache = (
                 self._infer_scan_cache
@@ -433,10 +442,16 @@ class VarlenSharedDecoder(nn.Module):
                     scan_cache=active_cache,
                 )
 
-        assert self.refine is not None and self.refine_act is not None
+        assert (
+            self.refine is not None
+            and self.refine_act is not None
+            and self.refine2 is not None
+        )
         assert self.up_conv2 is not None and self.ps2 is not None
         x_ref, cu_mid, hw_mid = self.refine(x, cu_mid, hw_mid)
-        x = x + self.refine_act(x_ref.to(f_3b.dtype))
+        x_ref = self.refine_act(x_ref.to(f_3b.dtype))
+        x_ref, cu_mid, hw_mid = self.refine2(x_ref, cu_mid, hw_mid)
+        x = x + x_ref.to(f_3b.dtype)
         x = self.norm_out(x)
         if (
             self.mid_bic_conv is not None
@@ -474,8 +489,8 @@ class AuxLRHead(nn.Module):
         c_t: int,
         track: Literal["A", "B"],
         in_patch_channels: int = 48,
-        init_scale: float = 0.2,
-        res_scale_init: float = 1.0,
+        init_scale: float = 0.03,
+        res_scale_init: float = 0.1,
     ) -> None:
         super().__init__()
         if track not in ("A", "B"):

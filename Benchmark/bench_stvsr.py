@@ -12,6 +12,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 import torch
+import yaml
 from torch import Tensor
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -38,6 +39,33 @@ except Exception as exc:  # pragma: no cover - depends on compiled CUDA wheels
     STVSREvaluator = None  # type: ignore[assignment]
     build_litest_k = None  # type: ignore[assignment]
     _MODEL_IMPORT_ERROR = exc
+
+
+def _parse_overrides(pairs: list[str] | None) -> dict[str, Any]:
+    """Parse CLI `--set section.key=val` arguments into a nested dict."""
+    overrides: dict[str, Any] = {}
+    if not pairs:
+        return overrides
+    for item in pairs:
+        if "=" not in item:
+            raise ValueError(f"Expected key=value override, got {item!r}.")
+        dotted_key, raw_val = item.split("=", 1)
+        val = yaml.safe_load(raw_val)
+        parts = dotted_key.strip().split(".")
+        cursor = overrides
+        for part in parts[:-1]:
+            cursor = cursor.setdefault(part, {})
+        cursor[parts[-1]] = val
+    return overrides
+
+
+def _strip_hf_prefix(rel_path: str, prefix: str) -> str:
+    """Strip a duplicated configured HF prefix from a relative path."""
+    clean = rel_path.strip("/")
+    norm_prefix = prefix.strip("/")
+    if norm_prefix and clean.startswith(f"{norm_prefix}/"):
+        return clean[len(norm_prefix) + 1 :]
+    return clean
 
 
 def _sync(device: torch.device) -> None:
@@ -305,7 +333,7 @@ def run_full_benchmark(
             from LiveST.Utils.hf_sync import HFStorageManager
 
             hf = HFStorageManager(cfg.hf)
-            hf.download_folder(hf_ckpt_rel, dest_dir)
+            hf.download_folder(_strip_hf_prefix(hf_ckpt_rel, cfg.hf.prefix), dest_dir)
             resolved_ckpt = target if target.exists() else dest_dir
 
     rows: list[dict[str, Any]] = []
@@ -426,6 +454,7 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run full STVSR benchmark and export tables/plots.")
     parser.add_argument("--config", type=str, default="Configs/base_track_a.yaml", help="Base YAML config.")
     parser.add_argument("--overlay", type=str, action="append", default=None, help="Overlay YAML config(s).")
+    parser.add_argument("--set", dest="overrides", type=str, action="append", default=None, help="Nested key=val override.")
     parser.add_argument("--ckpt", type=str, default=None, help="Optional checkpoint dir or .safetensors/.pt file.")
     parser.add_argument(
         "--hf-ckpt-rel",
@@ -447,7 +476,7 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
-    cfg = load_config(args.config, overlay_paths=args.overlay)
+    cfg = load_config(args.config, overlay_paths=args.overlay, overrides=_parse_overrides(args.overrides))
     report = run_full_benchmark(
         cfg=cfg,
         out_dir=args.out_dir,

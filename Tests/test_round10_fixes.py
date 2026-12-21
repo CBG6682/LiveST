@@ -281,12 +281,12 @@ def test_sync_run_artifacts_dry_run_filters_heavy_files(tmp_path: Path) -> None:
     assert "cache.pyc" not in listed_paths
 
 
-# --- Round 11: balanced decoder / aux init defaults (AST-based, no CUDA wheels needed) ---
+# --- Round 12: balanced decoder / aux / interpolator / YAML defaults (AST-based, no CUDA wheels needed) ---
 def _class_init_defaults(path: Path, class_name: str) -> dict[str, Any]:
     """Return {arg_name: literal_default} of `class_name.__init__` parsed via AST."""
     import ast
 
-    tree = ast.parse(path.read_text())
+    tree = ast.parse(path.read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and node.name == class_name:
             for fn in node.body:
@@ -296,26 +296,203 @@ def _class_init_defaults(path: Path, class_name: str) -> dict[str, Any]:
     raise AssertionError(f"{class_name}.__init__ not found in {path}")
 
 
-def test_round11_balanced_decoder_and_aux_init_defaults() -> None:
+def test_round12_defaults_and_arch_wiring() -> None:
+    """Verify Round 12 init defaults, 16-ch mid_bic_conv, 3*dim q_fuse, and YAML flags."""
     import ast
+
+    import yaml
 
     root = Path(__file__).resolve().parents[1]
     dec_path = root / "LiveST" / "Modules" / "decoder.py"
     dec = _class_init_defaults(dec_path, "VarlenSharedDecoder")
-    assert dec["final_init_scale"] == 0.2
-    assert dec["res_scale_init"] == 1.0
+    assert dec["final_init_scale"] == 0.03
+    assert dec["res_scale_init"] == 0.1
     aux = _class_init_defaults(dec_path, "AuxLRHead")
-    assert aux["init_scale"] == 0.2
-    assert aux["res_scale_init"] == 1.0
+    assert aux["init_scale"] == 0.03
+    assert aux["res_scale_init"] == 0.1
 
-    # aux_enc_head in LiteSTK must be built with init_scale=0.5
-    tree = ast.parse((root / "LiveST" / "Models" / "litest_k.py").read_text())
-    found = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "AuxLRHead":
-            kw = {k.arg: k.value for k in node.keywords}
-            if "use_aux_enc_head" in ast.dump(node):
-                continue
-            if isinstance(kw.get("init_scale"), ast.Constant) and kw["init_scale"].value == 0.5:
-                found = True
-    assert found, "aux_enc_head init_scale=0.5 not found in LiteSTK"
+    # Verify mid_bic_conv uses 16 output channels per HR pixel (16*16 for r4, 4*16 for r2_x2/B).
+    dec_tree = ast.parse(dec_path.read_text(encoding="utf-8"))
+    mid_bic_out_exprs: list[str] = []
+    for node in ast.walk(dec_tree):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Attribute)
+            and node.targets[0].attr == "mid_bic_conv"
+            and isinstance(node.value, ast.Call)
+            and len(node.value.args) >= 2
+        ):
+            mid_bic_out_exprs.append(ast.unparse(node.value.args[1]))
+    assert set(mid_bic_out_exprs) == {"16 * 16", "4 * 16"}, (
+        f"Unexpected mid_bic_conv out_channels expressions: {mid_bic_out_exprs}"
+    )
+
+    # Verify VarlenTemporalInterpolator.q_fuse takes [f_t, f_t1, f_t1 - f_t] (3 * self.dim).
+    interp_tree = ast.parse((root / "LiveST" / "Modules" / "interpolator.py").read_text(encoding="utf-8"))
+    q_fuse_in_exprs: list[str] = []
+    for node in ast.walk(interp_tree):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Attribute)
+            and node.targets[0].attr == "q_fuse"
+            and isinstance(node.value, ast.Call)
+            and len(node.value.args) >= 1
+        ):
+            q_fuse_in_exprs.append(ast.unparse(node.value.args[0]))
+    assert q_fuse_in_exprs == ["3 * self.dim"], f"Unexpected q_fuse input exprs: {q_fuse_in_exprs}"
+
+    # Verify aux_enc_head in LiteSTK uses Round 12 conservative init (0.03 / 0.1).
+    litest_tree = ast.parse((root / "LiveST" / "Models" / "litest_k.py").read_text(encoding="utf-8"))
+    found_aux_enc = False
+    for node in ast.walk(litest_tree):
+        target = None
+        if isinstance(node, ast.AnnAssign):
+            target = node.target
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        if (
+            target is not None
+            and isinstance(target, ast.Attribute)
+            and target.attr == "aux_enc_head"
+            and isinstance(node.value, ast.IfExp)
+        ):
+            call = node.value.body
+            if isinstance(call, ast.Call) and getattr(call.func, "id", "") == "AuxLRHead":
+                kw = {k.arg: k.value for k in call.keywords}
+                found_aux_enc = (
+                    isinstance(kw.get("init_scale"), ast.Constant)
+                    and kw["init_scale"].value == 0.03
+                    and isinstance(kw.get("res_scale_init"), ast.Constant)
+                    and kw["res_scale_init"].value == 0.1
+                )
+    assert found_aux_enc, "aux_enc_head init_scale=0.03, res_scale_init=0.1 not found in LiteSTK"
+
+    # Verify ModelConfig default and base YAML configs disable aux_enc_head by default.
+    assert ModelConfig().use_aux_enc_head is False
+    for yaml_name in ("base_track_a.yaml", "base_track_b.yaml"):
+        cfg_raw = yaml.safe_load((root / "Configs" / yaml_name).read_text(encoding="utf-8"))
+        assert cfg_raw["model"]["use_aux_enc_head"] is False, f"{yaml_name} must disable use_aux_enc_head"
+        assert float(cfg_raw["train"]["w_aux_enc"]) == 0.0, f"{yaml_name} must set w_aux_enc=0.0"
+
+
+def test_varlen_edge_fft_losses_zero_sync_precomputed_lists(monkeypatch: Any) -> None:
+    """Verify edge and FFT losses skip Tensor.tolist() when cu_list/hw_list are precomputed."""
+    edge_crit = VarlenMultiScaleEdgeLoss(eps=1e-3, scales=2)
+    fft_crit = VarlenFFTLoss(eps=1e-3)
+    pred, target, cu, hw = _pack_synthetic_batch([(8, 8), (6, 10)], patch_size=4, dtype=torch.float16, seed=12)
+
+    cu_list = tuple(int(v) for v in cu.tolist())
+    hw_list = tuple((int(h), int(w)) for h, w in hw.tolist())
+
+    with torch.no_grad():
+        ref_edge = edge_crit(pred, target, cu, hw, patch_size=4)
+        ref_fft = fft_crit(pred, target, cu, hw, patch_size=4)
+
+    def _forbid_tolist(self: torch.Tensor) -> Any:
+        raise AssertionError("Unexpected Tensor.tolist() sync with precomputed cu_list/hw_list")
+
+    monkeypatch.setattr(torch.Tensor, "tolist", _forbid_tolist)
+    loss_edge = edge_crit(pred, target, cu, hw, patch_size=4, cu_list=cu_list, hw_list=hw_list)
+    loss_fft = fft_crit(pred, target, cu, hw, patch_size=4, cu_list=cu_list, hw_list=hw_list)
+    monkeypatch.undo()
+
+    assert torch.allclose(loss_edge, ref_edge, atol=0.0, rtol=0.0)
+    assert torch.allclose(loss_fft, ref_fft, atol=0.0, rtol=0.0)
+    (loss_edge + loss_fft).backward()
+    assert pred.grad is not None and torch.isfinite(pred.grad).all()
+
+
+def test_trainer_stage2_no_resume_clears_stale_and_warm_starts_stage1_best(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Verify STVSRTrainer Stage 2 with resume=False wipes stale local slots and warm-starts stage1/best."""
+    stubbed_varlen_conv = "varlen_convolution" not in sys.modules
+    had_trainer = "LiveST.Engine.trainer" in sys.modules
+    had_evaluator = "LiveST.Engine.evaluator" in sys.modules
+    had_collator = "LiveST.Data.collator" in sys.modules
+    if stubbed_varlen_conv:
+        stub = types.ModuleType("varlen_convolution")
+        stub.images_to_varlen_patches = lambda *args, **kwargs: None  # type: ignore[attr-defined]
+        stub.varlen_patches_to_images = lambda *args, **kwargs: []  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "varlen_convolution", stub)
+
+    try:
+        from LiveST.Engine.checkpoint import CheckpointManager, ModelEMA
+
+        trainer_mod = importlib.import_module("LiveST.Engine.trainer")
+
+        def _make_model(fill: float) -> nn.Module:
+            m = nn.Linear(4, 4)
+            with torch.no_grad():
+                m.weight.fill_(fill)
+                m.bias.fill_(fill * 0.5)
+            return m
+
+        # Stage 1 best: diverge raw model (2.0) vs EMA (1.0) so warm-start must pick EMA.
+        stage1_dir = tmp_path / "run" / "stage1"
+        s1_mgr = CheckpointManager(local_dir=stage1_dir)
+        s1_model = _make_model(1.0)
+        s1_ema = ModelEMA(s1_model, decay=0.999, warmup=True)
+        s1_ema.update(s1_model)
+        with torch.no_grad():
+            s1_model.weight.fill_(2.0)
+            s1_model.bias.fill_(2.0)
+        s1_mgr.save(
+            slot="best",
+            model=s1_model,
+            ema=s1_ema,
+            step=50,
+            epoch=3,
+            best_metric=30.5,
+            history=[{"step": 50.0, "val_psnr": 30.5}],
+            sync_hf=False,
+        )
+
+        # Populate stale Stage 2 slots that must be deleted when resume=False.
+        stage2_dir = tmp_path / "run" / "stage2"
+        s2_mgr = CheckpointManager(local_dir=stage2_dir)
+        stale_model = _make_model(9.0)
+        for stale_slot in ("last", "best", "step_000100"):
+            s2_mgr.save(slot=stale_slot, model=stale_model, step=100, epoch=5, best_metric=99.0, sync_hf=False)
+        stale_done = stage2_dir / "done.json"
+        stale_done.write_text('{"completed": true}', encoding="utf-8")
+
+        cfg = ExperimentConfig()
+        cfg.train.resume = False
+        cfg.hf.enabled = False
+        s2_model = _make_model(-3.0)
+        trainer = trainer_mod.STVSRTrainer(
+            cfg=cfg,
+            model=s2_model,
+            ckpt_manager=s2_mgr,
+            stage=2,
+            device="cpu",
+        )
+
+        loaded = trainer._maybe_resume(prev_stage_local_dir=stage1_dir)
+        assert loaded is True
+        assert trainer.step == 0
+        assert trainer.epoch == 0
+        assert trainer.best_metric == -float("inf")
+        assert trainer.history == []
+        assert len(trainer.optimizer.state) == 0
+
+        for stale_name in ("last", "best", "step_000100", "done.json"):
+            assert not (stage2_dir / stale_name).exists(), f"Stale Stage 2 entry not cleared: {stale_name}"
+        assert (stage1_dir / "best" / "model.safetensors").is_file()
+        assert (stage1_dir / "best" / "ema.safetensors").is_file()
+
+        for k, v in s1_ema.module.state_dict().items():
+            assert torch.allclose(s2_model.state_dict()[k], v, atol=0.0)
+            assert torch.allclose(trainer.ema.module.state_dict()[k], v, atol=0.0)
+    finally:
+        if stubbed_varlen_conv:
+            if not had_trainer:
+                sys.modules.pop("LiveST.Engine.trainer", None)
+            if not had_evaluator:
+                sys.modules.pop("LiveST.Engine.evaluator", None)
+            if not had_collator:
+                sys.modules.pop("LiveST.Data.collator", None)

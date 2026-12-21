@@ -6,8 +6,10 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import torch
+import yaml
 from safetensors.torch import load_file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,10 +25,38 @@ from LiveST.Utils.hf_sync import HFStorageManager
 from LiveST.Utils.visualize import plot_success_failure_cases
 
 
+def _parse_overrides(pairs: list[str] | None) -> dict[str, Any]:
+    """Parse CLI `--set section.key=val` arguments into a nested dict."""
+    overrides: dict[str, Any] = {}
+    if not pairs:
+        return overrides
+    for item in pairs:
+        if "=" not in item:
+            raise ValueError(f"Expected key=value override, got {item!r}.")
+        dotted_key, raw_val = item.split("=", 1)
+        val = yaml.safe_load(raw_val)
+        parts = dotted_key.strip().split(".")
+        cursor = overrides
+        for part in parts[:-1]:
+            cursor = cursor.setdefault(part, {})
+        cursor[parts[-1]] = val
+    return overrides
+
+
+def _strip_hf_prefix(rel_path: str, prefix: str) -> str:
+    """Strip a duplicated configured HF prefix from a relative path."""
+    clean = rel_path.strip("/")
+    norm_prefix = prefix.strip("/")
+    if norm_prefix and clean.startswith(f"{norm_prefix}/"):
+        return clean[len(norm_prefix) + 1 :]
+    return clean
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate LiteST-K on a validation/test dataset.")
     parser.add_argument("--config", type=str, required=True, help="Base YAML config path.")
     parser.add_argument("--overlay", type=str, action="append", default=None, help="Overlay YAML path(s).")
+    parser.add_argument("--set", dest="overrides", type=str, action="append", default=None, help="Nested key=val override.")
     parser.add_argument("--ckpt", type=str, required=True, help="Path to checkpoint dir or `.safetensors` file.")
     parser.add_argument(
         "--hf-ckpt-rel",
@@ -43,7 +73,7 @@ def main() -> None:
     parser.add_argument("--out-vis", type=str, default="Assets/eval_cases.png", help="Output path for visualization PNG.")
     args = parser.parse_args()
 
-    cfg = load_config(args.config, overlay_paths=args.overlay)
+    cfg = load_config(args.config, overlay_paths=args.overlay, overrides=_parse_overrides(args.overrides))
     seed_everything(cfg.train.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -57,8 +87,9 @@ def main() -> None:
         if not has_local:
             dest_dir = ckpt_path.parent if ckpt_path.suffix == ".safetensors" else ckpt_path
             hf = HFStorageManager(cfg.hf)
-            print(f"[pull] Downloading checkpoint {args.hf_ckpt_rel} -> {dest_dir}")
-            hf.download_folder(args.hf_ckpt_rel, dest_dir)
+            hf_ckpt_rel = _strip_hf_prefix(args.hf_ckpt_rel, cfg.hf.prefix)
+            print(f"[pull] Downloading checkpoint {hf_ckpt_rel} -> {dest_dir}")
+            hf.download_folder(hf_ckpt_rel, dest_dir)
 
     if ckpt_path.is_dir():
         fname = "ema.safetensors" if args.use_ema and (ckpt_path / "ema.safetensors").is_file() else "model.safetensors"

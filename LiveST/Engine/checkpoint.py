@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import random
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +98,20 @@ class CheckpointManager:
         self.hf = hf_manager
         self.stage_rel_dir = stage_rel_dir.strip("/")
 
+    def clear_local_stage(self) -> None:
+        """Remove local checkpoints and completion markers inside `self.local_dir` only."""
+        if not self.local_dir.exists():
+            return
+        for entry in list(self.local_dir.iterdir()):
+            name = entry.name
+            if name in ("best", "last", "_prev_stage_init") or name.startswith("step_"):
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            elif name == "done.json" and (entry.is_file() or entry.is_symlink()):
+                entry.unlink()
+
     def _slot_dir(self, slot: str) -> Path:
         slot_path = self.local_dir / slot
         slot_path.mkdir(parents=True, exist_ok=True)
@@ -184,9 +199,11 @@ class CheckpointManager:
         restore_rng: bool = True,
         prev_stage_rel_dir: str | None = None,
         prev_stage_local_dir: str | Path | None = None,
+        warm_start_only: bool = False,
     ) -> dict[str, Any]:
         """Load checkpoint from local disk or HuggingFace Hub following `resume` semantics.
 
+        When `warm_start_only=True`, current-stage slots are bypassed and only `prev_stage_*` is checked.
         Returns a dict containing `loaded` (bool), `step`, `epoch`, `best_metric`, `sampler`, and `history`.
         """
         result: dict[str, Any] = {
@@ -203,9 +220,15 @@ class CheckpointManager:
 
         ckpt_dir = self.local_dir / slot
         is_prev_stage = False
-        if not (ckpt_dir / "model.safetensors").is_file():
+        has_local_slot = (not warm_start_only) and (ckpt_dir / "model.safetensors").is_file()
+        if not has_local_slot:
             downloaded = False
-            if self.hf is not None and self.hf.enabled and self.stage_rel_dir:
+            if (
+                not warm_start_only
+                and self.hf is not None
+                and self.hf.enabled
+                and self.stage_rel_dir
+            ):
                 downloaded = self.hf.download_checkpoint(
                     stage_rel_dir=self.stage_rel_dir,
                     local_dir=ckpt_dir,

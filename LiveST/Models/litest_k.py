@@ -143,8 +143,8 @@ class LiteSTK(nn.Module):
                 c_t=cfg.c_t,
                 track=cfg.track,
                 in_patch_channels=cfg.in_patch_channels,
-                init_scale=0.5,
-                res_scale_init=1.0,
+                init_scale=0.03,
+                res_scale_init=0.1,
             )
             if cfg.use_aux_enc_head
             else None
@@ -290,15 +290,15 @@ class LiteSTK(nn.Module):
         if mid_bic_logits is not None:
             bic_t = bic_2b.index_select(0, batch.idx_hr_t)
             bic_t1 = bic_2b.index_select(0, batch.idx_hr_t1)
-            # Compute sigmoid gating in FP32 over [L_hr_mid, 16, 2] to match (py, px, 3) layout.
-            g_t, g_t1 = torch.sigmoid(mid_bic_logits.float().view(-1, 16, 2)).chunk(2, dim=-1)
+            # Compute convex sigmoid blending in FP32 over [L_hr_mid, 16, 1] for (py, px, 3).
+            logits = mid_bic_logits.float().view(-1, 16, 1)
             if self.enable_t_embed and batch.t_per_tok_hr is not None:
-                t_hr = batch.t_per_tok_hr.float().view(-1, 1, 1)
-                g_t = (2.0 * (1.0 - t_hr)) * g_t
-                g_t1 = (2.0 * t_hr) * g_t1
+                t_hr = batch.t_per_tok_hr.float().clamp(1e-4, 1.0 - 1e-4).view(-1, 1, 1)
+                logits = logits + torch.log((1.0 - t_hr) / t_hr)
+            alpha = torch.sigmoid(logits)
             pred_mid = (
-                g_t * bic_t.float().view(-1, 16, 3)
-                + g_t1 * bic_t1.float().view(-1, 16, 3)
+                alpha * bic_t.float().view(-1, 16, 3)
+                + (1.0 - alpha) * bic_t1.float().view(-1, 16, 3)
             ).reshape(-1, 48) + res_mid.float()
             pred_mid = pred_mid.to(batch.bicubic_3b.dtype)
         else:
@@ -325,12 +325,13 @@ class LiteSTK(nn.Module):
         # 8. Training-only direct auxiliary LR endpoint reconstruction from the encoder.
         aux_lr_enc: Tensor | None = None
         if self.training and self.aux_enc_head is not None:
-            aux_lr_enc = self.aux_enc_head(
+            aux_enc_raw = self.aux_enc_head(
                 f_mid=f_all,
                 cu_mid=cu_tr,
                 hw_mid=hw_tr,
                 target_lr_hw=batch.hw_lr,
             )
+            aux_lr_enc = (aux_enc_raw.float() + 0.5).to(batch.x_lr.dtype)
 
         return LiteSTKOutput(
             pred_t=pred_t,

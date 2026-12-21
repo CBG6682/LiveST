@@ -92,6 +92,8 @@ def _unpack_varlen_patches_fp32(
     cu_seqlens: Tensor,
     hw_grid: Tensor,
     patch_size: int = 4,
+    cu_list: tuple[int, ...] | list[int] | None = None,
+    hw_list: tuple[tuple[int, int], ...] | list[tuple[int, int]] | None = None,
 ) -> list[Tensor]:
     """Unpack variable-length `[L, p*p*3]` tokens into FP32 `[3, H_i, W_i]` images."""
     if patch_size < 1:
@@ -104,8 +106,8 @@ def _unpack_varlen_patches_fp32(
         )
 
     tokens_fp32 = tokens.float()
-    cu_cpu = cu_seqlens.detach().cpu().tolist()
-    hw_cpu = hw_grid.detach().cpu().tolist()
+    cu_cpu = cu_list if cu_list is not None else cu_seqlens.detach().cpu().tolist()
+    hw_cpu = hw_list if hw_list is not None else hw_grid.detach().cpu().tolist()
 
     images: list[Tensor] = []
     for idx, (h_raw, w_raw) in enumerate(hw_cpu):
@@ -141,6 +143,8 @@ class VarlenMultiScaleEdgeLoss(nn.Module):
         cu_seqlens: Tensor,
         hw_grid: Tensor,
         patch_size: int = 4,
+        cu_list: tuple[int, ...] | list[int] | None = None,
+        hw_list: tuple[tuple[int, int], ...] | list[tuple[int, int]] | None = None,
     ) -> Tensor:
         """Compute batch mean of per-sample multi-scale edge Charbonnier loss.
 
@@ -150,8 +154,12 @@ class VarlenMultiScaleEdgeLoss(nn.Module):
             hw_grid: [B, 2] (int32/int64)
             returns: scalar () (fp32)
         """
-        pred_imgs = _unpack_varlen_patches_fp32(pred, cu_seqlens, hw_grid, patch_size=patch_size)
-        tgt_imgs = _unpack_varlen_patches_fp32(target, cu_seqlens, hw_grid, patch_size=patch_size)
+        pred_imgs = _unpack_varlen_patches_fp32(
+            pred, cu_seqlens, hw_grid, patch_size=patch_size, cu_list=cu_list, hw_list=hw_list
+        )
+        tgt_imgs = _unpack_varlen_patches_fp32(
+            target, cu_seqlens, hw_grid, patch_size=patch_size, cu_list=cu_list, hw_list=hw_list
+        )
         if not pred_imgs:
             return pred.float().sum() * 0.0
 
@@ -204,6 +212,8 @@ class VarlenFFTLoss(nn.Module):
         cu_seqlens: Tensor,
         hw_grid: Tensor,
         patch_size: int = 4,
+        cu_list: tuple[int, ...] | list[int] | None = None,
+        hw_list: tuple[tuple[int, int], ...] | list[tuple[int, int]] | None = None,
     ) -> Tensor:
         """Compute batch mean of per-sample complex-spectrum Charbonnier loss.
 
@@ -213,8 +223,12 @@ class VarlenFFTLoss(nn.Module):
             hw_grid: [B, 2] (int32/int64)
             returns: scalar () (fp32)
         """
-        pred_imgs = _unpack_varlen_patches_fp32(pred, cu_seqlens, hw_grid, patch_size=patch_size)
-        tgt_imgs = _unpack_varlen_patches_fp32(target, cu_seqlens, hw_grid, patch_size=patch_size)
+        pred_imgs = _unpack_varlen_patches_fp32(
+            pred, cu_seqlens, hw_grid, patch_size=patch_size, cu_list=cu_list, hw_list=hw_list
+        )
+        tgt_imgs = _unpack_varlen_patches_fp32(
+            target, cu_seqlens, hw_grid, patch_size=patch_size, cu_list=cu_list, hw_list=hw_list
+        )
         if not pred_imgs:
             return pred.float().sum() * 0.0
 
@@ -302,14 +316,30 @@ class LiteSTKLoss(nn.Module):
             loss_temp = zero
 
         hw_hr_b = getattr(batch, "hw_hr_b", None)
+        cu_hr_b_list = getattr(batch, "cu_hr_b_list", None)
+        hw_hr_b_list = getattr(batch, "hw_hr_b_list", None)
         if hw_hr_b is not None and self.w_edge > 0.0:
-            loss_edge = self.edge_loss(outputs.pred_mid, batch.gt_mid, cu_hr_b, hw_hr_b)
+            loss_edge = self.edge_loss(
+                outputs.pred_mid,
+                batch.gt_mid,
+                cu_hr_b,
+                hw_hr_b,
+                cu_list=cu_hr_b_list,
+                hw_list=hw_hr_b_list,
+            )
             total = total + self.w_edge * loss_edge
         else:
             loss_edge = zero
 
         if hw_hr_b is not None and self.w_fft > 0.0:
-            loss_fft = self.fft_loss(outputs.pred_mid, batch.gt_mid, cu_hr_b, hw_hr_b)
+            loss_fft = self.fft_loss(
+                outputs.pred_mid,
+                batch.gt_mid,
+                cu_hr_b,
+                hw_hr_b,
+                cu_list=cu_hr_b_list,
+                hw_list=hw_hr_b_list,
+            )
             total = total + self.w_fft * loss_fft
         else:
             loss_fft = zero

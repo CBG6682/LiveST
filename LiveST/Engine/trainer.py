@@ -108,6 +108,25 @@ class STVSRTrainer:
     ) -> bool:
         """Resume from current stage checkpoint or warm-start from previous stage best."""
         if not self.cfg.train.resume:
+            self.ckpt.clear_local_stage()
+            self.step = 0
+            self.epoch = 0
+            self.best_metric = -float("inf")
+            self.history = []
+            # Warm-start Stage 2 weights from Stage 1 best without restoring optimizer or counters.
+            if self.stage == 2 and (prev_stage_rel_dir or prev_stage_local_dir):
+                prev_state = self.ckpt.load(
+                    model=self.model,
+                    ema=self.ema,
+                    slot="best",
+                    resume=True,
+                    restore_optimizer=False,
+                    restore_rng=False,
+                    prev_stage_rel_dir=prev_stage_rel_dir,
+                    prev_stage_local_dir=prev_stage_local_dir,
+                    warm_start_only=True,
+                )
+                return bool(prev_state["loaded"])
             return False
 
         state = self.ckpt.load(
@@ -142,6 +161,7 @@ class STVSRTrainer:
                 restore_rng=False,
                 prev_stage_rel_dir=prev_stage_rel_dir,
                 prev_stage_local_dir=prev_stage_local_dir,
+                warm_start_only=True,
             )
             if prev_state["loaded"]:
                 return True
@@ -359,6 +379,7 @@ class STVSRTrainer:
                         f"PSNR={val_psnr:.3f} dB SSIM={eval_res['ssim_center']:.4f} "
                         f"PSNR_end={eval_res['psnr_endpoints']:.3f} dB"
                     )
+                    extra_val_psnr: float | None = None
                     if extra_val_dataset is not None:
                         extra_res = self.evaluator.evaluate(
                             self.ema.module,
@@ -373,8 +394,13 @@ class STVSRTrainer:
                             f"PSNR={extra_val_psnr:.3f} dB SSIM={extra_res['ssim_center']:.4f} "
                             f"PSNR_end={extra_res['psnr_endpoints']:.3f} dB"
                         )
-                    if val_psnr > self.best_metric:
-                        self.best_metric = val_psnr
+                    selection_metric = (
+                        0.5 * (val_psnr + extra_val_psnr)
+                        if (self.stage == 2 and extra_val_psnr is not None)
+                        else val_psnr
+                    )
+                    if selection_metric > self.best_metric:
+                        self.best_metric = selection_metric
                         self._save_checkpoint(
                             slot="best",
                             sampler=sampler,
@@ -452,7 +478,11 @@ class STVSRTrainer:
             "completed": completed,
             "stopped_by_budget": stopped_by_budget,
             "peak_vram_mb": peak_vram_mb,
-            "sec_per_step": float((time.monotonic() - start_time) / max(1, steps_this_run)),
+            "sec_per_step": (
+                float((time.monotonic() - start_time) / float(steps_this_run))
+                if steps_this_run > 0
+                else 0.0
+            ),
             "skipped_steps": int(skipped_steps),
             "history": self.history,
         }

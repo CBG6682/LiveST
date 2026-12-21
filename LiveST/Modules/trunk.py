@@ -183,7 +183,7 @@ class VarlenTrunk(nn.Module):
     def reset_parameters(self) -> None:
         """Initialize trunk-level embeddings."""
         if self.frame_emb is not None:
-            nn.init.trunc_normal_(self.frame_emb.weight, std=0.02)
+            nn.init.trunc_normal_(self.frame_emb.weight, std=0.1)
 
     def forward(
         self,
@@ -210,16 +210,13 @@ class VarlenTrunk(nn.Module):
         sin_2d: Tensor | None = None
         if self.rope_2d is not None and coords is not None:
             cos_2d, sin_2d = self.rope_2d(coords, dtype=torch.float16)
-        frame_emb_added = False
         for block in self.blocks:
             if (
-                not frame_emb_added
-                and block.use_pair_attn
+                block.use_pair_attn
                 and self.frame_emb is not None
                 and tr_frame_id is not None
             ):
                 x = x + self.frame_emb(tr_frame_id).to(x.dtype)
-                frame_emb_added = True
             x = block(
                 x,
                 cu_seqlens=cu_seqlens,

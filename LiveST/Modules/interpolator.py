@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 
-from varlen_convolution import VarlenConv2d
+from varlen_convolution import ConvMeta, VarlenConv2d, build_meta
 from varlen_transformer import RoPE2D, VarlenCrossAttention1D
 from varlen_transformer.ops import varlen_cross_gqa_attention, varlen_vision_sra_gqa
 
@@ -24,7 +24,7 @@ def _mlp_hidden_dim(dim: int, mlp_ratio: float) -> int:
 
 
 class _VarlenCrossBlock(nn.Module):
-    """Pre-norm cross-attention block followed by a SwiGLU MLP."""
+    """Pre-norm cross-attention block with optional PEG and SwiGLU MLP."""
 
     def __init__(
         self,
@@ -32,8 +32,13 @@ class _VarlenCrossBlock(nn.Module):
         num_heads_q: int,
         num_heads_kv: int,
         mlp_ratio: float = 2.0,
+        use_block_peg: bool = False,
     ) -> None:
         super().__init__()
+        self.use_block_peg = bool(use_block_peg)
+        self.peg: VarlenPEG | None = (
+            VarlenPEG(dim, kernel_size=3) if self.use_block_peg else None
+        )
         self.norm_q = VarlenRMSNorm(dim)
         self.norm_kv = VarlenRMSNorm(dim)
         self.cross_attn = VarlenCrossAttention1D(
@@ -57,6 +62,8 @@ class _VarlenCrossBlock(nn.Module):
         sin_q: Tensor | None = None,
         cos_k: Tensor | None = None,
         sin_k: Tensor | None = None,
+        hw_q: Tensor | None = None,
+        conv_meta_q: ConvMeta | None = None,
     ) -> Tensor:
         """Refine intermediate query tokens using downsampled endpoint K/V tokens.
 
@@ -66,7 +73,10 @@ class _VarlenCrossBlock(nn.Module):
             cu_seqlens_q: [B+1] (int32)
             cu_seqlens_k: [B+1] (int32)
             cos_q, sin_q, cos_k, sin_k: RoPE2D outputs (fp16) | None
+            hw_q: [B, 2] (int32) | None
         """
+        if self.peg is not None and hw_q is not None:
+            q = self.peg(q, cu_seqlens_q, hw_q, meta=conv_meta_q)
         if (
             cos_q is not None
             and sin_q is not None
@@ -141,7 +151,7 @@ class VarlenTemporalInterpolator(nn.Module):
         self.kv_stride = int(kv_stride)
         self.use_q_peg = bool(use_q_peg)
 
-        self.q_fuse = nn.Linear(2 * self.dim, self.dim, bias=False)
+        self.q_fuse = nn.Linear(3 * self.dim, self.dim, bias=False)
         self.t_embed = TimeEmbedding(self.dim) if self.enable_t_embed else None
         self.q_peg: VarlenPEG | None = (
             VarlenPEG(self.dim, kernel_size=3) if self.use_q_peg else None
@@ -160,10 +170,12 @@ class VarlenTemporalInterpolator(nn.Module):
                     num_heads_q=num_heads_q,
                     num_heads_kv=num_heads_kv,
                     mlp_ratio=mlp_ratio,
+                    use_block_peg=(idx % 2 == 1),
                 )
-                for _ in range(self.depth)
+                for idx in range(self.depth)
             ]
         )
+        self.has_any_block_peg = any(block.use_block_peg for block in self.blocks)
         self.norm_out = VarlenRMSNorm(self.dim)
         self.reset_parameters()
 
@@ -209,17 +221,21 @@ class VarlenTemporalInterpolator(nn.Module):
         if f_all.shape[0] == 0 or l_mid == 0:
             return f_all.new_empty((l_mid, self.dim))
 
-        # Build query tokens from paired endpoints without host synchronization.
+        # Build query tokens with directional motion contrast (f_t1 - f_t).
         f_t = f_all.index_select(0, idx_tr_t)
         f_t1 = f_all.index_select(0, idx_tr_t1)
-        q = self.q_fuse(torch.cat([f_t, f_t1], dim=-1))
+        q = self.q_fuse(torch.cat([f_t, f_t1, f_t1 - f_t], dim=-1))
 
         if self.t_embed is not None and t_vals is not None and batch_id_tr_mid is not None:
             t_emb = self.t_embed(t_vals).to(q.dtype).index_select(0, batch_id_tr_mid)
             q = q + t_emb
 
+        conv_meta_q: ConvMeta | None = None
+        if hw_mid_tr is not None and (self.q_peg is not None or self.has_any_block_peg):
+            conv_meta_q = build_meta(cu_mid_tr, hw_mid_tr, stride=1)
+
         if self.q_peg is not None and hw_mid_tr is not None:
-            q = self.q_peg(q, cu_mid_tr, hw_mid_tr)
+            q = self.q_peg(q, cu_mid_tr, hw_mid_tr, meta=conv_meta_q)
 
         # Downsample K/V spatially; striding cu_kv by 2 pairs (t, t+1) zero-copy.
         kv_tokens, cu_kv, _ = self.kv_down(f_all, cu_tr, hw_tr)
@@ -248,5 +264,7 @@ class VarlenTemporalInterpolator(nn.Module):
                 sin_q=sin_q,
                 cos_k=cos_k,
                 sin_k=sin_k,
+                hw_q=hw_mid_tr,
+                conv_meta_q=conv_meta_q,
             )
         return self.norm_out(q)

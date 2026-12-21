@@ -180,7 +180,11 @@ class ParquetTripletDataset(Dataset[dict[str, Any]]):
             else f"s{shard_idx:03d}_{row_idx:06d}"
         )
 
-        rng = random.Random() if self.augment else random.Random(self.seed + index)
+        rng = (
+            random.Random((torch.initial_seed() + index) % (2**32))
+            if self.augment
+            else random.Random(self.seed + index)
+        )
         crop_hw = override_crop
         if crop_hw is None and self.crop_sizes:
             crop_hw = self.crop_sizes[rng.randrange(len(self.crop_sizes))]

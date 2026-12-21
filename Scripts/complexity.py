@@ -91,28 +91,44 @@ def _vision_gdn_stats(
     n_tokens: int,
     dim: int,
     bidirectional: bool = False,
+    hidden_dim: int | None = None,
+    conv_size: int = 4,
 ) -> tuple[int, int]:
-    """Estimate (params, macs) for VisionDeltaBlock (linear-time gated delta rule)."""
+    """Estimate (params, macs) for VisionDeltaBlock (shared-weight bidir + fused SwiGLU)."""
     num_q_heads = max(1, (dim + 63) // 64)
     num_kv_heads = num_q_heads
     d_k = 64
     d_v = 64
     d_q_total = num_q_heads * d_k
-    d_kv_total = num_kv_heads * d_k
+    d_k_total = num_kv_heads * d_k
     d_v_total = num_kv_heads * d_v
+    d_qkv_total = d_q_total + d_k_total + d_v_total
     d_out_total = num_q_heads * d_v
     dirs = 2 if bidirectional else 1
 
-    # Projections: Q, K, V, gate(beta/alpha per head), output projection.
-    p_qkv = dim * (d_q_total + d_kv_total + d_v_total)
-    p_gates = dim * (2 * num_q_heads)
-    p_out = d_out_total * dim
-    params = dirs * (p_qkv + p_gates + p_out)
+    # W_proj splits: [q, k, v, b, w, f, o_gate]. Weights are shared across directions.
+    total_proj_dim = (
+        d_q_total + d_k_total + d_v_total + d_k_total + d_v_total + d_k_total + d_out_total
+    )
+    p_proj, m_proj = _linear_stats(n_tokens, dim, total_proj_dim, bias=False)
+    p_conv = conv_size * d_qkv_total
+    m_conv = dirs * n_tokens * conv_size * d_qkv_total
+    p_aux = num_kv_heads + num_kv_heads * d_k + d_v  # A_log, dt_bias, o_norm_weight
+    p_out, m_out = _linear_stats(n_tokens, d_out_total, dim, bias=False)
 
-    # Recurrent state update + readout per token per direction (~4 * H_q * d_k * d_v).
-    proj_macs = n_tokens * params
-    scan_macs = dirs * n_tokens * (4 * num_q_heads * d_k * d_v)
-    return params, proj_macs + scan_macs
+    # Recurrent state update + readout per token per direction (~4 * H_kv * d_k * d_v).
+    scan_macs = dirs * n_tokens * (4 * num_kv_heads * d_k * d_v)
+
+    params = p_proj + p_conv + p_aux + p_out
+    macs = m_proj + m_conv + scan_macs + m_out
+
+    eff_hidden = (2 * dim) if hidden_dim is None else int(hidden_dim)
+    if eff_hidden > 0:
+        p_mlp, m_mlp = _swiglu_stats(n_tokens, dim, eff_hidden)
+        params += 2 * dim + p_mlp  # norm1_weight, norm2_weight, SwiGLU MLP
+        macs += m_mlp
+
+    return params, macs
 
 
 def _default_lr_hw(track: str, hr_hw: tuple[int, int] = (720, 1280)) -> tuple[int, int]:
@@ -226,7 +242,7 @@ def profile_litest_k_complexity(
     _add("trunk", p_tr_tot, m_tr_tot)
 
     # 4. Temporal Interpolator (1 midpoint frame attending to 2 endpoint frames).
-    p_ip_q, m_ip_q = _linear_stats(n_tr, 2 * c_t, c_t, bias=False)
+    p_ip_q, m_ip_q = _linear_stats(n_tr, 3 * c_t, c_t, bias=False)
     p_ip_kv, m_ip_kv = _conv_stats(2 * n_kv, c_t, c_t, 3)
     p_ip_tot = p_ip_q + p_ip_kv + c_t  # norm_out
     m_ip_tot = m_ip_q + m_ip_kv
@@ -246,7 +262,11 @@ def profile_litest_k_complexity(
         p_ip_tot += p_te
         m_ip_tot += m_te
 
-    for _ in range(cfg.l_interp):
+    for idx in range(cfg.l_interp):
+        if idx % 2 == 1:
+            p_bpeg, m_bpeg = _conv_stats(n_tr, c_t, c_t, 3)
+            p_ip_tot += p_bpeg
+            m_ip_tot += m_bpeg
         p_ca, m_ca = _cross_attn_stats(
             n_q=n_tr,
             n_kv=2 * n_kv,
@@ -287,7 +307,7 @@ def profile_litest_k_complexity(
         p_dec_tot += p_u1
         m_dec_tot += m_u1
         if use_gated_mid_bic:
-            p_mb, m_mb = _conv_stats(n_tr, c_t, 16 * 32, 3)
+            p_mb, m_mb = _conv_stats(n_tr, c_t, 16 * 16, 3)
             p_dec_tot += p_mb
             m_dec_tot += m_mb
     else:
@@ -314,16 +334,18 @@ def profile_litest_k_complexity(
                 n_tokens=3 * n_dec,
                 dim=c0,
                 bidirectional=(cfg.decoder_mixer == "gdn_bidir"),
+                hidden_dim=2 * c0,
             )
-            p_dec_tot += mixer_depth * (p_mx + c0)
+            p_dec_tot += mixer_depth * p_mx
             m_dec_tot += mixer_depth * m_mx
 
         p_rf, m_rf = _conv_stats(3 * n_dec, c0, c0, 3)
+        p_rf2, m_rf2 = _conv_stats(3 * n_dec, c0, c0, 3)
         p_u2, m_u2 = _conv_stats(3 * n_dec, c0, 4 * c_in, 5)
-        p_dec_tot += p_rf + c0 + p_u2  # include PReLU params
-        m_dec_tot += m_rf + m_u2
+        p_dec_tot += c0 + p_rf + c0 + p_rf2 + c0 + p_u2  # up1_act, refine, refine_act, refine2, norm_out, up_conv2
+        m_dec_tot += m_rf + m_rf2 + m_u2
         if use_gated_mid_bic:
-            p_mb, m_mb = _conv_stats(n_dec, c0, 4 * 32, 3)
+            p_mb, m_mb = _conv_stats(n_dec, c0, 4 * 16, 3)
             p_dec_tot += p_mb
             m_dec_tot += m_mb
     _add("decoder", p_dec_tot, m_dec_tot)

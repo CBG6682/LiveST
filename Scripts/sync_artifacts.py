@@ -8,6 +8,7 @@ import fnmatch
 import json
 import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -214,6 +215,33 @@ def sync_run_artifacts(
     result["uploaded_dirs"] = uploaded_dirs
     if errors:
         result["errors"] = errors
+    elif uploaded_dirs:
+        done_remote_rel = f"{remote_base}/DONE.json"
+        done_payload: dict[str, Any] = {
+            "run": run_name,
+            "time": datetime.now(timezone.utc).isoformat(),
+            "commit": manifest["git_commit"],
+            "file_count": len(manifest_files),
+            "total_bytes": total_bytes,
+            "repo_id": hf_cfg.repo_id,
+            "remote_base": full_remote_base,
+        }
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                done_path = Path(tmpdir) / "DONE.json"
+                done_path.write_text(json.dumps(done_payload, indent=2), encoding="utf-8")
+                hf.upload_file(
+                    local_path=done_path,
+                    remote_rel_path=done_remote_rel,
+                    commit_message=f"artifacts: mark {run_name} done",
+                )
+            result["done_remote_path"] = f"{full_remote_base}/DONE.json"
+            print(f"[hf] Uploaded {hf_cfg.repo_id}/{full_remote_base}/DONE.json")
+        except Exception as exc:
+            err_msg = f"DONE.json -> {done_remote_rel}: {exc}"
+            errors.append(err_msg)
+            result["errors"] = errors
+            print(f"[warn] Failed to upload DONE.json ({err_msg})")
     print(f"[download] {download_cmd}")
     return result
 

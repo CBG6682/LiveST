@@ -33,7 +33,7 @@ model:
   use_trunk_pair_attn: true
   interp_kv_stride: 1
   use_gated_mid_bicubic: true
-  use_aux_enc_head: true
+  use_aux_enc_head: false
 
 data:
   stage1_dataset: bijinc/vimeo-90k-medium
@@ -67,17 +67,17 @@ train:
   resume: true
   stages_to_run: [preprocess, pretrain, finetune, eval, benchmark]
   stage1_steps: 40000
-  stage2_steps: 6000
+  stage2_steps: 3000
   token_budget_stage1: 8192
   token_budget_stage2: 8192
   grad_accum_steps: 1
   grad_clip: 1.0
   ema_decay: 0.999
   lr_stage1: 2.0e-4
-  lr_stage2: 3.0e-5
+  lr_stage2: 2.0e-5
   lr_min: 1.0e-6
   warmup_steps: 1000
-  warmup_steps_stage2: 300
+  warmup_steps_stage2: 200
   scaler_init_scale_stage1: 8192.0
   scaler_init_scale_stage2: 2048.0
   scaler_growth_interval: 500
@@ -85,14 +85,14 @@ train:
   adam_betas: [0.9, 0.99]
   weight_decay: 0.0
   charb_eps: 1.0e-3
-  w_t: 0.5
-  w_t1: 0.5
+  w_t: 1.0
+  w_t1: 1.0
   w_mid: 2.0
-  w_aux_lr: 0.2
-  w_aux_enc: 0.02
+  w_aux_lr: 0.15
+  w_aux_enc: 0.0
   w_temp: 0.05
-  w_edge: 0.1
-  w_fft: 0.05
+  w_edge: 0.05
+  w_fft: 0.02
   p_random_t: 0.0
   log_every_steps: 100
   val_every_steps: 2000

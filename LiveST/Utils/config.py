@@ -45,7 +45,7 @@ class ModelConfig:
     use_trunk_pair_attn: bool = True
     interp_kv_stride: int = 1
     use_gated_mid_bicubic: bool = True
-    use_aux_enc_head: bool = True
+    use_aux_enc_head: bool = False
 
 
 @dataclass
@@ -93,17 +93,17 @@ class TrainConfig:
         default_factory=lambda: ["preprocess", "pretrain", "finetune", "eval", "benchmark"]
     )
     stage1_steps: int = 40000
-    stage2_steps: int = 6000
+    stage2_steps: int = 3000
     token_budget_stage1: int = 8192
     token_budget_stage2: int = 8192
     grad_accum_steps: int = 1
     grad_clip: float = 1.0
     ema_decay: float = 0.999
     lr_stage1: float = 2e-4
-    lr_stage2: float = 3.0e-5
+    lr_stage2: float = 2.0e-5
     lr_min: float = 1e-6
     warmup_steps: int = 1000
-    warmup_steps_stage2: int = 300
+    warmup_steps_stage2: int = 200
     scaler_init_scale_stage1: float = 8192.0
     scaler_init_scale_stage2: float = 2048.0
     scaler_growth_interval: int = 500
@@ -111,14 +111,14 @@ class TrainConfig:
     adam_betas: tuple[float, float] = (0.9, 0.99)
     weight_decay: float = 0.0
     charb_eps: float = 1e-3
-    w_t: float = 0.5
-    w_t1: float = 0.5
+    w_t: float = 1.0
+    w_t1: float = 1.0
     w_mid: float = 2.0
-    w_aux_lr: float = 0.2
-    w_aux_enc: float = 0.05
+    w_aux_lr: float = 0.15
+    w_aux_enc: float = 0.0
     w_temp: float = 0.05
-    w_edge: float = 0.1
-    w_fft: float = 0.05
+    w_edge: float = 0.05
+    w_fft: float = 0.02
     p_random_t: float = 0.0
     log_every_steps: int = 100
     val_every_steps: int = 2000
