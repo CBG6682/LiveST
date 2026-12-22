@@ -2,7 +2,7 @@
   <img src="Assets/title.svg" alt="LiveST" width="720">
 </h1>
 
-<p align="center"><em>LiteST-K: Lightweight Flow-Free Two-Frame Space-Time Video Super-Resolution (STVSR)</em></p>
+<p align="center"><em>LiteST-K: Lightweight flow-free two-frame Space-Time Video Super-Resolution (STVSR)</em></p>
 
 <p align="center">
   <img src="https://img.shields.io/github/last-commit/CBG6682/LiveST?style=flat&logo=git&logoColor=white&labelColor=454545&color=E91E63" alt="last commit">
@@ -25,44 +25,45 @@
 
 | **6.70M** | **41.96 FPS** | **51.4 MB** | **+1.04 dB** |
 |:---:|:---:|:---:|:---:|
-| Track A Small parameters | Inference speed on Vid4 | Peak inference VRAM | Gain over Bicubic+4x (Vid4) |
+| Small (Track A) params | Vid4 inference speed | Peak inference VRAM | Over Bicubic+4x (Vid4) |
 
 </div>
 
 <details>
 <summary><b>Table of Contents</b></summary>
 
-- [Overview and models](#overview-and-models)
+- [Project summary](#project-summary)
 - [Architecture](#architecture)
-- [Performance and visual results](#performance-and-visual-results)
-- [Limitations and weakness analysis](#limitations-and-weakness-analysis)
-- [Installation and usage](#installation-and-usage)
-- [Project structure](#project-structure)
+- [Results](#results)
+- [Limitations](#limitations)
+- [Quick start](#quick-start)
 - [License](#license)
 
 </details>
 
 ---
 
-## Overview and models
+## Project summary
 
-`LiveST` implements **LiteST-K** for two-frame **Space-Time Video Super-Resolution (STVSR)**. Given a pair of low-resolution frames `(I_t, I_{t+1})`, the model jointly reconstructs three high-resolution frames `(SR_t, SR_mid, SR_{t+1})` at `t = 0.5` without optical flow estimation.
+`LiveST` implements **LiteST-K**, a flow-free two-frame STVSR model that takes a low-resolution frame pair `(I_t, I_{t+1})` and jointly outputs three high-resolution frames `(SR_t, SR_mid, SR_{t+1})` at `t = 0.5`.
 
-- **Flow-free design:** Spatio-temporal alignment is handled directly by varlen attention and gated interpolation layers on GPU.
-- **Two scaling tracks:** Supports **Track A** (`×4` spatial, `×2` temporal: `180×320 → 720×1280`) and **Track B** (`×2` spatial, `×2` temporal: `360×640 → 720×1280`).
-- **Lightweight and low VRAM:** The default `LiteST-K-Small-A` (`Configs/base_track_a.yaml`) has `6.697M` parameters, runs at `23.83 ms/frame` (`41.96 FPS`), and uses `51.4 MB` peak VRAM during Vid4 inference.
-
-| Model size | `c0` | `c_t` | `l_trunk` | `l_interp` | `H_q / H_kv` | Parameters (Track A) |
-| :--- | ---: | ---: | ---: | ---: | :---: | ---: |
-| `tiny` | 64 | 128 | 4 | 2 | 2 / 2 | ~2.34M |
-| `small` *(default)* | 64 | 192 | 6 | 3 | 3 / 3 | **6.697M** |
-| `base` | 64 | 256 | 8 | 3 | 4 / 4 | ~11.55M |
+| Field | Details |
+| :--- | :--- |
+| **Task** | Two-frame STVSR (`×4` spatial / `×2` temporal in Track A; `×2` / `×2` in Track B) |
+| **Input → output** | Track A: `180×320 → 720×1280` · Track B: `360×640 → 720×1280` |
+| **Model configs** | `tiny` (~2.34M), `small` (**6.697M**, `Configs/base_track_a.yaml`), `base` (~11.55M) |
+| **Trained weights** | Only **Track A Small (`track_a_small_v2`)** on Hugging Face (`CBG6682/LiveST`); `tiny`, `base`, and Track B are config-only |
+| **HF checkpoint paths** | `checkpoints/track_a/small/track_a_small_v2/stage1/{best,last}/` (recommended: `stage1/best/ema.safetensors`, ~25.6 MB) and `stage2/{best,last}/` |
+| **Training data** | Stage 1: `bijinc/vimeo-90k-medium` (`40k` steps, FP16) · Stage 2: `danjacobellis/vimeo1080p` (`3k` steps, FP16) |
+| **Evaluation data** | `Vimeo-90K-T` (`paschalc24/vimeo-90k-test-full`, 3,782 samples) · `Vid4` (`Iceclear/REDS4/Vid4.zip`, 237 samples) |
+| **CUDA submodules** | `Varlen-Attention`, `Varlen-Convolution`, `Varlen-Gated-DeltaNet`, `Vision-Gated-DeltaNet`, `cutlass` |
+| **Cloud workflows** | `probe.ipynb` (quick check & preprocessing) · `demo.ipynb` (full Stage 1/2 train, eval & benchmark) |
 
 ---
 
 ## Architecture
 
-`LiteST-K` packs variable-length inputs onto a `4×4` patch grid (`48` channels) and decodes all three output frames in a single weight-shared decoder pass.
+`LiteST-K` packs variable-length inputs onto a `4×4` patch grid (`48` channels) and decodes all three frames jointly through a single weight-shared decoder.
 
 ```mermaid
 flowchart LR
@@ -70,10 +71,10 @@ flowchart LR
     IN --> BIC["Bicubic base"]
     PACK --> STEM["PatchEmbed + StemRefine"]
     STEM --> ENTRY["TrackEntry"]
-    ENTRY --> TRUNK["VarlenTrunk (Pair Attn + SwiGLU)"]
+    ENTRY --> TRUNK["VarlenTrunk"]
     TRUNK --> INTERP["Temporal Interpolator"]
     STEM --> GATE["Gated Skip"]
-    TRUNK --> DEC["Shared Decoder (2x gdn_bidir)"]
+    TRUNK --> DEC["Shared Decoder"]
     INTERP --> DEC
     GATE --> DEC
     DEC --> BLEND["Gated Bicubic + Residual"]
@@ -81,48 +82,36 @@ flowchart LR
     BLEND --> OUT["SR (t, mid, t+1)"]
 ```
 
-| Module | Core components | Role |
+| Module | Design | Role |
 | :--- | :--- | :--- |
-| **Stem & TrackEntry** | `PatchEmbed(48 → 64, k=3)` + residual `VarlenConv2d` + `TrackEntry` (`s=1` / `s=2`) | Extracts low-resolution features and maps Track A/B onto the shared `45×80` trunk grid. |
-| **VarlenTrunk** | `6` blocks with `VarlenPEG`, `VarlenRMSNorm`, Fused 2D RoPE GQA, `SwiGLUMLP`; odd blocks enable Joint Pair Self-Attention with `frame_emb` | Learns spatial representations and exchanges information directly across `(I_t, I_{t+1})`. |
-| **VarlenTemporalInterpolator** | `q_fuse` + `q_peg`, `kv_stride=1`, `3` blocks of Fused 2D RoPE Cross-Attn + `SwiGLUMLP` | Synthesizes midpoint features `F_mid` without `kv_stride` downsampling to preserve motion cues. |
-| **Motion-Aware Gated Skip** | `mid_skip_gate` (`Linear(3*C0, 2*C0)` zero-init, `sigmoid`) | Blends skip features from `I_t` and `I_{t+1}` conditioned on motion magnitude `|s_{t+1} - s_t|`. |
-| **VarlenSharedDecoder** | `UpConv3 + PixelShuffle(×2)` + `SkipFuse` + `2× gdn_bidir` (`HORIZ`/`VERT`) + residual refine + `UpConv5 + PixelShuffle(×2)` | Reconstructs all `3B` frames jointly at lower cost than high-resolution self-attention. |
-| **Gated Midpoint Bicubic** | Zero-init `mid_bic_conv` + `mid_bic_ps` + FP32 `sigmoid` | Mixes `bic_t` and `bic_t1` per pixel for the midpoint frame before adding the predicted residual. |
-| **AuxLRHead** *(training only)* | `VarlenRMSNorm` + auxiliary LR midpoint prediction | Supervises the interpolator during training with `0` inference overhead. |
+| **Stem & TrackEntry** | `PatchEmbed(48 → 64, k=3)` + residual `VarlenConv2d` + `TrackEntry` (`s=1` / `s=2`) | Maps Track A/B onto the shared `45×80` trunk grid. |
+| **VarlenTrunk** | `6` blocks: `VarlenPEG`, `VarlenRMSNorm`, Fused 2D RoPE GQA, `SwiGLUMLP`; odd blocks add Pair Self-Attention with `frame_emb` | Exchanges spatial and cross-frame context between `(I_t, I_{t+1})`. |
+| **Temporal Interpolator** | `q_fuse` + `q_peg`, `kv_stride=1`, `3` Cross-Attn blocks + `SwiGLUMLP` | Builds midpoint features `F_mid` without `kv_stride` downsampling. |
+| **Gated Skip** | Zero-init `Linear(3*C0, 2*C0)` + `sigmoid` conditioned on `|s_{t+1} - s_t|` | Motion-aware skip blending for the midpoint frame. |
+| **Shared Decoder** | `UpConv3 + PS(×2)` + `SkipFuse` + `2× gdn_bidir` (`HORIZ`/`VERT`) + refine + `UpConv5 + PS(×2)` | Jointly decodes all `3B` frames faster than high-res self-attention. |
+| **Gated Midpoint Bicubic** | Zero-init `mid_bic_conv` + `mid_bic_ps` + FP32 `sigmoid` | Per-pixel blend of `bic_t` and `bic_t1` plus predicted residual. |
+| **AuxLRHead** *(train only)* | Auxiliary LR midpoint supervision (`w_aux_lr=0.15`) | Guides interpolator training with `0` inference cost. |
 
-Training runs in two stages using an FP32 composite loss combining `VarlenCharbonnierLoss`, `VarlenMultiScaleEdgeLoss` (`w_edge=0.05`), `VarlenFFTLoss` (`w_fft=0.02`), `loss_aux_lr` (`w_aux_lr=0.15`), and `VarlenTemporalConsistencyLoss` (`w_temp=0.05`, Stage 2 only).
+Training uses FP32 composite loss: `VarlenCharbonnierLoss` (`w_t=1.0`, `w_t1=1.0`, `w_mid=2.0`), `VarlenMultiScaleEdgeLoss` (`w_edge=0.05`), `VarlenFFTLoss` (`w_fft=0.02`), `loss_aux_lr` (`0.15`), and Stage 2 `VarlenTemporalConsistencyLoss` (`w_temp=0.05`).
 
 ---
 
-## Performance and visual results
+## Results
 
-Results for **`LiteST-K-Small-A` (`track_a_small_v2`)** after `40,000` Stage 1 steps (`bijinc/vimeo-90k-medium`, `0.703 s/step`, `1329.4 MB` VRAM, `56` GradScaler skips = `0.14%`) and `3,000` Stage 2 steps (`danjacobellis/vimeo1080p`, `1.013 s/step`, `1382.2 MB` VRAM, `0` skips).
+Measured for **`LiteST-K-Small-A` (`track_a_small_v2`)** on GPU with Y-channel `PSNR`/`SSIM` (`crop_border=4`). Lower is better for `LPIPS` and `tOF`.
 
-### Stage 1 vs Stage 2 evaluation
+- **Training stats:** Stage 1 (`40,000` steps) ran at `0.703 s/step`, `1329.4 MB` VRAM (`56` GradScaler skips = `0.14%`). Stage 2 (`3,000` steps) ran at `1.013 s/step`, `1382.2 MB` VRAM (`0` skips).
 
-*(Lower is better for `LPIPS` and `tOF`; `PSNR`/`SSIM` are evaluated on the Y channel with `crop_border=4`.)*
-
-| Dataset | Checkpoint | `PSNR_center` (dB) ↑ | `SSIM_center` ↑ | `PSNR_end` (dB) ↑ | `SSIM_end` ↑ | `LPIPS` ↓ | `tOF` ↓ |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Vimeo-T** (3,782 samples) | Stage 1 (`@40k`) | **30.554** | **0.8615** | **32.137** | **0.8815** | **0.2344** | **0.6366** |
-| **Vimeo-T** (3,782 samples) | Stage 2 (`best@500`) | 30.544 | 0.8611 | 32.134 | 0.8814 | 0.2369 | 0.6479 |
-| **Vid4** (237 samples) | Stage 1 (`@40k`) | 23.898 | **0.6519** | 24.136 | **0.6538** | **0.4589** | 0.2568 |
-| **Vid4** (237 samples) | Stage 2 (`best@500`) | **23.899** | 0.6514 | 24.136 | 0.6535 | 0.4610 | **0.2564** |
+| Dataset | Checkpoint | `PSNR_center` (dB) ↑ | `SSIM_center` ↑ | `PSNR_end` (dB) ↑ | `SSIM_end` ↑ | `LPIPS` ↓ | `tOF` ↓ | Latency med / p95 (ms) ↓ | VRAM (MB) ↓ |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Vimeo-T** (3,782) | Stage 1 (`@40k`) | **30.554** | **0.8615** | **32.137** | **0.8815** | **0.2344** | **0.6366** | — | — |
+| **Vimeo-T** (3,782) | Stage 2 (`best@500`) | 30.544 | 0.8611 | 32.134 | 0.8814 | 0.2369 | 0.6479 | — | — |
+| **Vid4** (237) | Stage 1 (`@40k`) | 23.898 | **0.6519** | 24.136 | **0.6538** | **0.4589** | 0.2568 | — | — |
+| **Vid4** (237) | Stage 2 (`best@500`) | **23.899** | 0.6514 | 24.136 | 0.6535 | 0.4610 | **0.2564** | 23.83 / 24.84 | 51.4 |
+| **Vid4** (237) | Bicubic+4x | 22.863 | 0.5665 | 23.296 | 0.5851 | 0.5986 | 0.3032 | **1.10 / 1.19** | **20.9** |
 
 > [!TIP]
-> For overall quality across **Vimeo-T** and **Vid4**, **`stage1/best`** (`@40k`) matches or slightly outperforms `stage2/best` (`@500`) and is recommended as the default inference checkpoint.
-
-### Comparison against measured baseline (Vid4, 237 samples)
-
-| Model | Params (M) | `PSNR_center` (dB) ↑ | `SSIM_center` ↑ | `LPIPS` ↓ | `tOF` ↓ | Latency median / p95 (ms) ↓ | FPS ↑ | Peak VRAM (MB) ↓ |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **LiteST-K-Small-A** *(Stage 2)* | 6.697 | **23.90** | **0.6514** | **0.4610** | **0.2564** | 23.83 / 24.84 | 41.96 | 51.4 |
-| **Bicubic+4x** | 0.000 | 22.86 | 0.5665 | 0.5986 | 0.3032 | **1.10 / 1.19** | **906.78** | **20.9** |
-
-### Training curves
-
-Stage 1 converges monotonically through step `40,000` (`val PSNR = 30.347 dB`, `SSIM = 0.8435`). Stage 2 peaks early at steps `500–1,000` (`val PSNR = 30.900–30.902 dB` on `vimeo1080p`) and then drifts slightly downward on both `val` and `extra_val`.
+> **`stage1/best`** (`@40k`) matches or slightly beats `stage2/best` (`@500`) across all Vimeo-T metrics and Vid4 `SSIM`/`LPIPS`. Use `stage1/best/ema.safetensors` as the default checkpoint.
 
 <p align="center">
   <img src="Assets/track_a_small_v2/train_track_a_small_v2_stage1.png" alt="Stage 1 loss and validation PSNR curves" width="85%">
@@ -132,10 +121,6 @@ Stage 1 converges monotonically through step `40,000` (`val PSNR = 30.347 dB`, `
   <img src="Assets/track_a_small_v2/train_track_a_small_v2_stage2.png" alt="Stage 2 loss and validation PSNR curves" width="85%">
 </p>
 
-### Visual outputs
-
-Best and highest-error evaluation cases on `Vid4` and `Vimeo-T` (Stage 1):
-
 <p align="center">
   <img src="Assets/track_a_small_v2/eval_stage1_vid4_cases.png" alt="Stage 1 visual comparison on Vid4" width="85%">
 </p>
@@ -144,83 +129,40 @@ Best and highest-error evaluation cases on `Vid4` and `Vimeo-T` (Stage 1):
   <img src="Assets/track_a_small_v2/eval_stage1_vimeo_t_cases.png" alt="Stage 1 visual comparison on Vimeo-T" width="85%">
 </p>
 
-Sample interpolated SR frame from an LR pair (`infer_inputs/frame0.png`, `frame1.png`):
-
 <p align="center">
-  <img src="Assets/track_a_small_v2/infer/sr_mid_t0.50.png" alt="Interpolated SR frame at t=0.50" width="50%">
+  <img src="Assets/track_a_small_v2/infer/sr_mid_t0.50.png" alt="Sample interpolated SR frame at t=0.50" width="45%">
 </p>
 
 ---
 
-## Limitations and weakness analysis
+## Limitations
 
-- **Gap vs multi-frame STVSR papers:** On `Vid4`, `LiteST-K-Small-A` (`23.90 dB` center / `24.14 dB` endpoints, `SSIM 0.652`) trails published multi-frame methods such as `Zooming Slow-Mo`, `TMNet`, and `RSTT-S/L` (typically `~26.1–26.5 dB`, `SSIM ~0.796–0.805`) by roughly **`2.0–2.6 dB`**. On `Vimeo-T`, `30.55 dB` center / `32.14 dB` endpoints is also below the `33.1–37.0 dB` range reported across Fast/Medium/Slow splits.
-- **Two-frame context limit:** Processing only `(I_t, I_{t+1})` leaves the model without longer temporal context (4–7 frames or recurrent hidden state), limiting quality under large motion and occlusion.
-- **Stage 1 plateau and short training budget:** On Stage 1 validation, steps `38k → 40k` only gained `+0.003 dB` (`30.344 → 30.347 dB`). Training for `40k` steps on the `vimeo-90k-medium` triplet subset is also much shorter than the `200k–600k` iterations on full septuplets used in prior papers.
-- **Stage 2 domain drift:** Finetuning on `vimeo1080p` (`PSNR_end ≈ 38.65 dB` vs `31.69 dB` on Vimeo90k) with `lr_stage2 = 2e-5` (`20×` Stage 1's final LR of `1e-6`) raises `grad_norm` from `0.039` to `0.14–0.51` and causes `ExtraVal` to decline monotonically from `30.347 dB` to `30.270 dB`.
-- **Metric and degradation differences:** Published numbers often average all output frames (including endpoints, which score `+1.58 dB` higher than `center` on Vimeo-T here) and may differ slightly in LR `bicubic` downscaling conventions.
-
-> [!NOTE]
-> Tuning Stage 2 alone (lower `lr_stage2`, mixing Vimeo90k samples, re-weighting `w_temp`) is expected mainly to prevent drift and yield modest gains (`~0.02–0.15 dB`). Closing the gap to multi-frame models requires expanding temporal context (multi-frame or recurrent state), verifying LR degradation parity, and increasing the training budget.
+- **Gap vs multi-frame STVSR papers:** `LiteST-K-Small-A` (`23.90 dB` center / `24.14 dB` endpoints on `Vid4`, `SSIM 0.652`) trails multi-frame baselines such as `Zooming Slow-Mo`, `TMNet`, and `RSTT-S/L` (`~26.1–26.5 dB`, `SSIM ~0.796–0.805`) by about **`2.0–2.6 dB`**, and trails published `Vimeo-T` splits (`33.1–37.0 dB`).
+- **Two-frame context limit:** Only `(I_t, I_{t+1})` are visible, preventing longer temporal reasoning across occlusions and large motion.
+- **Stage 1 plateau and short budget:** Validation gain flattened to `+0.003 dB` over `38k → 40k` (`30.344 → 30.347 dB`); `40k` steps on `vimeo-90k-medium` triplets is far shorter than `200k–600k` iterations on full septuplets.
+- **Stage 2 domain drift:** Finetuning on sharper `vimeo1080p` (`PSNR_end ≈ 38.65 dB` vs `31.69 dB` on Vimeo90k) at `lr_stage2 = 2e-5` (`20×` Stage 1's final LR `1e-6`) raises `grad_norm` (`0.039 → 0.14–0.51`) and lowers `ExtraVal` from `30.347` to `30.270 dB`.
+- **Protocol differences:** Papers commonly average all frames (endpoints score `+1.58 dB` higher than `center` on Vimeo-T here) and may use slightly different LR bicubic downscaling conventions.
 
 ---
 
-## Installation and usage
+## Quick start
 
-### Setup
-
-Requires Python `>= 3.10` and a CUDA-capable GPU with PyTorch `>= 2.0.0`.
+Requires Python `>= 3.10`, a CUDA GPU, and PyTorch `>= 2.0.0`. Clone with `--recursive` to pull the `Third_party/` kernel submodules.
 
 ```bash
-git clone https://github.com/CBG6682/LiveST.git
+git clone --recursive https://github.com/CBG6682/LiveST.git
 cd LiveST
 pip install -r requirements.txt
 pip install -e . --no-build-isolation
 ```
 
-### Training (`Scripts/train.py`)
-
-```bash
-# Stage 1: pretrain on preprocessed shards
-python Scripts/train.py \
-  --config Configs/base_track_a.yaml \
-  --stage 1 \
-  --data-dir data/vimeo_medium \
-  --val-dir data/vimeo_medium \
-  --ckpt-dir Checkpoints \
-  --assets-dir Assets
-
-# Stage 2: warm-start from stage1/best on vimeo1080p
-python Scripts/train.py \
-  --config Configs/base_track_a.yaml \
-  --stage 2 \
-  --no-resume \
-  --data-dir data/vimeo1080p \
-  --val-dir data/vimeo1080p \
-  --extra-val-dir data/vimeo_medium \
-  --ckpt-dir Checkpoints \
-  --assets-dir Assets
-```
-
-### Evaluation and visualization (`Scripts/eval.py`)
-
-```bash
-python Scripts/eval.py \
-  --config Configs/base_track_a.yaml \
-  --ckpt Checkpoints/track_a/small/track_a_small_v2/stage1/best \
-  --use-ema \
-  --data-dir data/vid4 \
-  --visualize \
-  --out-json Assets/eval_vid4.json \
-  --out-vis Assets/eval_vid4_cases.png
-```
-
-### Inference from an LR frame pair (`Scripts/infer.py`)
+### Inference (auto-downloads `stage1/best` from Hugging Face)
 
 ```bash
 python Scripts/infer.py \
   --config Configs/base_track_a.yaml \
   --ckpt Checkpoints/track_a/small/track_a_small_v2/stage1/best \
+  --hf-ckpt-rel checkpoints/track_a/small/track_a_small_v2/stage1/best \
   --use-ema \
   --frame0 Assets/track_a_small_v2/infer_inputs/frame0.png \
   --frame1 Assets/track_a_small_v2/infer_inputs/frame1.png \
@@ -228,44 +170,25 @@ python Scripts/infer.py \
   --out-dir Assets/infer_out
 ```
 
-### Benchmark and notebooks
+### Evaluation and training
 
 ```bash
-python Benchmark/bench_stvsr.py \
+# Evaluate on preprocessed Vid4 shards
+python Scripts/eval.py \
   --config Configs/base_track_a.yaml \
   --ckpt Checkpoints/track_a/small/track_a_small_v2/stage1/best \
-  --data-dir data/vid4 \
-  --out-dir Assets/bench
+  --hf-ckpt-rel checkpoints/track_a/small/track_a_small_v2/stage1/best \
+  --use-ema --data-dir data/vid4 --visualize
+
+# Train Stage 1 (pretrain) and Stage 2 (warm-start from stage1/best)
+python Scripts/train.py --config Configs/base_track_a.yaml --stage 1 --data-dir data/vimeo_medium --val-dir data/vimeo_medium
+python Scripts/train.py --config Configs/base_track_a.yaml --stage 2 --no-resume --data-dir data/vimeo1080p --val-dir data/vimeo1080p --extra-val-dir data/vimeo_medium
 ```
 
-Two notebooks are also provided: `probe.ipynb` (quick verification and data preprocessing) and `demo.ipynb` (end-to-end Stage 1, Stage 2, evaluation, and benchmark pipeline for cloud environments such as Kaggle).
-
----
-
-## Project structure
-
-```text
-LiveST/
-├── Assets/                  # Loss curves, evaluation visualizations, and infer samples
-├── Benchmark/               # Baseline, decoder mixer, codec, and STVSR Pareto benchmarks
-├── Configs/                 # YAML configs for Track A/B, model sizes, and smoke tests
-├── Docs/                    # Evaluation protocol and reference notes
-├── LiveST/
-│   ├── Data/                # Preprocessing, parquet dataset, and varlen token packing
-│   ├── Engine/              # Checkpointing, trainer, and streaming evaluator
-│   ├── Models/              # LiteST-K wrapper and factory
-│   ├── Modules/             # Trunk, interpolator, decoder, norm/MLP, and losses
-│   └── Utils/               # Config, environment, HF sync, metrics, and visualization
-├── Scripts/                 # CLI tools for train, eval, infer, preprocess, and smoke test
-├── Tests/                   # Unit and regression tests (pytest)
-├── probe.ipynb              # Quick pre-run gate and preprocessing notebook
-├── demo.ipynb               # Official training and evaluation notebook
-├── pyproject.toml
-└── requirements.txt
-```
+For full cloud runs (Kaggle), use `probe.ipynb` for preprocessing/sanity checks and `demo.ipynb` for Stage 1, Stage 2, evaluation, and benchmarking.
 
 ---
 
 ## License
 
-No `LICENSE` file is currently included in this repository. Please contact the author before redistributing or using this code commercially.
+No `LICENSE` file is currently included in this repository. Contact the author before redistributing or using this code commercially.
