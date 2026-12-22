@@ -5,6 +5,7 @@
 <p align="center"><em>LiteST-K: Lightweight flow-free two-frame Space-Time Video Super-Resolution (STVSR)</em></p>
 
 <p align="center">
+  <img src="https://img.shields.io/github/license/CBG6682/LiveST?style=flat&logo=opensourceinitiative&logoColor=white&labelColor=454545&color=E91E63" alt="license">
   <img src="https://img.shields.io/github/last-commit/CBG6682/LiveST?style=flat&logo=git&logoColor=white&labelColor=454545&color=E91E63" alt="last commit">
   <img src="https://img.shields.io/github/languages/top/CBG6682/LiveST?style=flat&labelColor=454545&color=E91E63" alt="top language">
   <img src="https://img.shields.io/github/languages/count/CBG6682/LiveST?style=flat&labelColor=454545&color=E91E63" alt="languages">
@@ -191,4 +192,4 @@ For full cloud runs (Kaggle), use `probe.ipynb` for preprocessing/sanity checks 
 
 ## License
 
-No `LICENSE` file is currently included in this repository. Contact the author before redistributing or using this code commercially.
+This project is licensed under the Apache License 2.0. See [LICENSE](LICENSE) for details.
