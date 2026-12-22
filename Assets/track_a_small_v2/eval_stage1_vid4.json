@@ -1,0 +1,12 @@
+{
+  "num_samples": 237,
+  "use_y_channel": true,
+  "crop_border": 4,
+  "psnr_center": 23.89768284814788,
+  "ssim_center": 0.6519152283165526,
+  "psnr_endpoints": 24.136142380482614,
+  "ssim_endpoints": 0.6538470000154358,
+  "lpips": 0.45888648505955304,
+  "tof": 0.2568191956473645,
+  "vis_path": "Assets/track_a_small_v2/eval_stage1_vid4_cases.png"
+}

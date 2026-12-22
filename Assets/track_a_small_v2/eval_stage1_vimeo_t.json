@@ -1,0 +1,12 @@
+{
+  "num_samples": 3782,
+  "use_y_channel": true,
+  "crop_border": 4,
+  "psnr_center": 30.553705125359425,
+  "ssim_center": 0.8615058003823824,
+  "psnr_endpoints": 32.13727309062397,
+  "ssim_endpoints": 0.881515021459064,
+  "lpips": 0.2344114379189014,
+  "tof": 0.6365981611497316,
+  "vis_path": "Assets/track_a_small_v2/eval_stage1_vimeo_t_cases.png"
+}

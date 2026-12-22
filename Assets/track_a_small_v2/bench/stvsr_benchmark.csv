@@ -1,0 +1,11 @@
+name,category,params_m,num_samples,psnr_center,ssim_center,psnr_endpoints,ssim_endpoints,latency_median_ms,latency_p95_ms,fps,peak_vram_mb,status,is_ours,is_published,lpips,tof,track,vid4_psnr_center,vid4_ssim_center,vimeo_psnr_center,vimeo_ssim_center,source
+LiteST-K-Small-A,LiteST-K (Track A),6.697,237,23.89870651520738,0.6513977853054739,24.136373623173903,0.6535458913080803,23.83191649641958,24.841623999964213,41.96053641553487,51.39306640625,OK,True,False,0.460983920449446,0.2564138838649984,,,,,,
+Bicubic+4x,Measured baseline,0.0,237,22.86294942388476,0.5665454379113918,23.29584180209078,0.5850563520872141,1.1028000008082017,1.1925868984690169,906.7827341921804,20.91796875,,False,False,0.5985906972915311,0.30316197432485387,,,,,,
+Zooming Slow-Mo,One-stage STVSR,11.1,,,,,,,,,,,,True,,,A,,,,,CVPR 2020 (Docs/protocol.md)
+TMNet,One-stage continuous,12.3,,,,,,,,,,,,True,,,A,,,,,CVPR 2021 (Docs/protocol.md)
+RSTT-S,One-stage Transformer,4.7,,,,,,,,,,,,True,,,A,,,,,CVPR 2022 (Docs/protocol.md)
+RSTT-L,One-stage Transformer,7.7,,,,,,,,,,,,True,,,A,,,,,CVPR 2022 (Docs/protocol.md)
+SAFA,One-stage adaptive,4.94,,,,,,,,,,,,True,,,A,,,,,ICCV 2023 / arXiv:2310.17294 (Docs/protocol.md)
+VideoINR,Continuous STVSR,11.3,,,,,,,,,,,,True,,,A,,,,,CVPR 2022 / arXiv:2206.04647 (Docs/protocol.md)
+MoTIF,Continuous STVSR,12.6,,,,,,,,,,,,True,,,A,,,,,CVPR 2023 (Docs/protocol.md)
+BF-STVSR,Continuous STVSR,13.5,,,,,,,,,,,,True,,,A,,,,,arXiv:2501.11043 (Docs/protocol.md)
