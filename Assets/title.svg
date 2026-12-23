@@ -8,15 +8,30 @@
       <stop offset="0.75" stop-color="#7C4DFF"/>
       <stop offset="1" stop-color="#E91E63"/>
     </linearGradient>
+    <linearGradient id="e" x1="261" y1="33" x2="335" y2="107" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#E91E63"/>
+      <stop offset="1" stop-color="#7C4DFF"/>
+    </linearGradient>
     <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="900" height="140">
-      <text x="450" y="101" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="88" font-weight="800" fill="#fff">LiveST</text>
+      <text x="367" y="100" text-anchor="start" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="86" font-weight="800" letter-spacing="-1.5" fill="#fff">LiveST</text>
     </mask>
     <style>
       .sweep { animation: sweep 6s linear infinite; }
+      .pulse { animation: pulse 2.4s ease-in-out infinite; }
       @keyframes sweep { to { transform: translateX(-900px); } }
-      @media (prefers-reduced-motion: reduce) { .sweep { animation: none; } }
+      @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+      @media (prefers-reduced-motion: reduce) {
+        .sweep, .pulse { animation: none; }
+      }
     </style>
   </defs>
+  <g aria-hidden="true">
+    <line x1="251" y1="47" x2="251" y2="93" stroke="#E91E63" stroke-width="3" stroke-linecap="round" stroke-opacity="0.55"/>
+    <line x1="345" y1="47" x2="345" y2="93" stroke="#7C4DFF" stroke-width="3" stroke-linecap="round" stroke-opacity="0.55"/>
+    <rect x="261" y="33" width="74" height="74" rx="18" fill="url(#e)" fill-opacity="0.08" stroke="url(#e)" stroke-width="3.2"/>
+    <path d="M272 72 H282 L289 55 L298 85 L307 58 L314 72 H324" fill="none" stroke="url(#e)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle class="pulse" cx="318" cy="48" r="3.5" fill="#E91E63"/>
+  </g>
   <g mask="url(#m)">
     <rect class="sweep" x="0" y="0" width="1800" height="140" fill="url(#g)"/>
   </g>

@@ -38,6 +38,7 @@
 - [Results](#results)
 - [Limitations](#limitations)
 - [Quick start](#quick-start)
+- [Future directions](#future-directions)
 - [License](#license)
 
 </details>
@@ -64,7 +65,7 @@
 
 ## Architecture
 
-`LiteST-K` packs variable-length inputs onto a `4×4` patch grid (`48` channels) and decodes all three frames jointly through a single weight-shared decoder.
+`LiteST-K` avoids optical flow by packing variable-length inputs onto a `4×4` patch grid (`48` channels) and aligning both tracks onto a shared `45×80` trunk grid. A single weight-shared decoder processes all `3B` frames (`t`, `mid`, `t+1`) in one packed pass using bidirectional DeltaNet mixing instead of high-resolution self-attention.
 
 ```mermaid
 flowchart LR
@@ -93,13 +94,14 @@ flowchart LR
 | **Gated Midpoint Bicubic** | Zero-init `mid_bic_conv` + `mid_bic_ps` + FP32 `sigmoid` | Per-pixel blend of `bic_t` and `bic_t1` plus predicted residual. |
 | **AuxLRHead** *(train only)* | Auxiliary LR midpoint supervision (`w_aux_lr=0.15`) | Guides interpolator training with `0` inference cost. |
 
-Training uses FP32 composite loss: `VarlenCharbonnierLoss` (`w_t=1.0`, `w_t1=1.0`, `w_mid=2.0`), `VarlenMultiScaleEdgeLoss` (`w_edge=0.05`), `VarlenFFTLoss` (`w_fft=0.02`), `loss_aux_lr` (`0.15`), and Stage 2 `VarlenTemporalConsistencyLoss` (`w_temp=0.05`).
+- **Loss composition (FP32):** `VarlenCharbonnierLoss` (`w_t=1.0`, `w_t1=1.0`, `w_mid=2.0`), `VarlenMultiScaleEdgeLoss` (`w_edge=0.05`), `VarlenFFTLoss` (`w_fft=0.02`), `loss_aux_lr` (`0.15`), and Stage 2 `VarlenTemporalConsistencyLoss` (`w_temp=0.05`).
+- **Key trade-off:** Zero-init gates (`mid_skip_gate`, `mid_bic_conv`) keep optimization stable at step 0, while limiting context to two frames trades away multi-frame occlusion reasoning for low VRAM (`51.4 MB` peak inference) and real-time throughput (`41.96 FPS`).
 
 ---
 
 ## Results
 
-Measured for **`LiteST-K-Small-A` (`track_a_small_v2`)** on GPU with Y-channel `PSNR`/`SSIM` (`crop_border=4`). Lower is better for `LPIPS` and `tOF`.
+Measured for **`LiteST-K-Small-A` (`track_a_small_v2`)** on GPU with Y-channel `PSNR`/`SSIM` (`crop_border=4`). Arrows indicate direction (`↑` higher is better, `↓` lower is better); bold values mark the best result per dataset (and lowest runtime/VRAM on `Vid4`).
 
 - **Training stats:** Stage 1 (`40,000` steps) ran at `0.703 s/step`, `1329.4 MB` VRAM (`56` GradScaler skips = `0.14%`). Stage 2 (`3,000` steps) ran at `1.013 s/step`, `1382.2 MB` VRAM (`0` skips).
 
@@ -143,6 +145,7 @@ Measured for **`LiteST-K-Small-A` (`track_a_small_v2`)** on GPU with Y-channel `
 - **Stage 1 plateau and short budget:** Validation gain flattened to `+0.003 dB` over `38k → 40k` (`30.344 → 30.347 dB`); `40k` steps on `vimeo-90k-medium` triplets is far shorter than `200k–600k` iterations on full septuplets.
 - **Stage 2 domain drift:** Finetuning on sharper `vimeo1080p` (`PSNR_end ≈ 38.65 dB` vs `31.69 dB` on Vimeo90k) at `lr_stage2 = 2e-5` (`20×` Stage 1's final LR `1e-6`) raises `grad_norm` (`0.039 → 0.14–0.51`) and lowers `ExtraVal` from `30.347` to `30.270 dB`.
 - **Protocol differences:** Papers commonly average all frames (endpoints score `+1.58 dB` higher than `center` on Vimeo-T here) and may use slightly different LR bicubic downscaling conventions.
+- **Incomplete matrix of weights and runtime runs:** Only `track_a_small_v2` has trained checkpoints (`tiny`, `base`, and `Track B` are config-only), and `Vid4` latency/VRAM were measured on Stage 2 (`best@500`) rather than directly on the recommended `stage1/best` checkpoint.
 
 ---
 
@@ -187,6 +190,18 @@ python Scripts/train.py --config Configs/base_track_a.yaml --stage 2 --no-resume
 ```
 
 For full cloud runs (Kaggle), use `probe.ipynb` for preprocessing/sanity checks and `demo.ipynb` for Stage 1, Stage 2, evaluation, and benchmarking.
+
+---
+
+## Future directions
+
+Each next step below directly addresses a limitation documented above:
+
+- **Stabilize Stage 2 finetuning:** Reduce `lr_stage2` closer to Stage 1's final LR, mix `vimeo-90k` replay data with `vimeo1080p` to curb domain drift, and ablate `w_temp` so endpoint and `LPIPS` metrics do not regress.
+- **Scale training data and schedule:** Move beyond the short triplet-only Stage 1 budget (`40k` steps on `vimeo-90k-medium`) toward longer schedules on full septuplet sequences to test where validation actually saturates.
+- **Broaden temporal context:** Investigate multi-frame conditioning or recurrent state reuse beyond the current `(I_t, I_{t+1})` pair to better handle occlusions and large motion while retaining the flow-free varlen pipeline.
+- **Complete the model and track suite:** Train and evaluate the existing `tiny`, `base`, and `Track B` (`2×` / `2×`) YAML configs, and run direct latency/VRAM benchmarking on `stage1/best`.
+- **Standardize evaluation and arbitrary-`t` inference:** Report both `center` and all-frame averages under unified downscaling settings (see `Docs/protocol.md`), and validate the optional `enable_t_embed` path for non-midpoint interpolation.
 
 ---
 
