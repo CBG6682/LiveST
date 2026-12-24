@@ -32,3 +32,5 @@ wandb/
 *.pt
 *.pth
 *.safetensors
+env.json
+DONE.json
